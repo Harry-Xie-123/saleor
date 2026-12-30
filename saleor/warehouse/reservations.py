@@ -8,6 +8,7 @@ from django.db.models import F, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from ..checkout.bundles import LineDemand, fetch_bundles_for_lines, get_line_demand
 from ..core.exceptions import InsufficientStock, InsufficientStockData
 from ..core.tracing import traced_atomic_transaction
 from ..product.models import ProductVariant, ProductVariantChannelListing
@@ -99,15 +100,34 @@ def reserve_stocks(
     calculate_stocks_with_shipping_zones: bool,
 ):
     """Reserve stocks for given `checkout_lines` in given country."""
-    variants_ids = [line.variant_id for line in checkout_lines]
-    variants = [variant for variant in variants if variant.pk in variants_ids]
-    variants_map = {variant.id: variant for variant in variants}
+    checkout_lines = list(checkout_lines)
+    bundles = fetch_bundles_for_lines(checkout_lines, channel.id)
+    variants_ids = [
+        line.variant_id for line in checkout_lines if line.pk not in bundles
+    ]
+    variants_map = {
+        variant.id: variant for variant in variants if variant.pk in variants_ids
+    }
 
     # Reservation is only applied to checkout lines with variants with track inventory
-    # set to True
-    checkout_lines = get_checkout_lines_to_reserve(checkout_lines, variants_map)
-    if not checkout_lines:
+    # set to True. In the case of bundles, the components are reserved.
+    demand = [
+        LineDemand(line, variants_map[line.variant_id], line.quantity)
+        for line in get_checkout_lines_to_reserve(
+            [line for line in checkout_lines if line.pk not in bundles], variants_map
+        )
+    ]
+    for line in checkout_lines:
+        if bundle := bundles.get(line.pk):
+            demand.extend(
+                component_demand
+                for component_demand in get_line_demand(line, line.variant, bundle)
+                if component_demand.variant.track_inventory
+            )
+    if not demand:
         return
+    checkout_lines = list({line.pk: line for line, _, _ in demand}.values())
+    variants = list({variant.pk: variant for _, variant, _ in demand}.values())
 
     stocks = list(
         stock_qs_select_for_update()
@@ -166,11 +186,12 @@ def reserve_stocks(
 
     insufficient_stocks: list[InsufficientStockData] = []
     reservations: list[Reservation] = []
-    for line in checkout_lines:
-        stock_reservations = variant_to_stocks[line.variant_id]
+    for line, line_variant, quantity in demand:
+        stock_reservations = variant_to_stocks[line_variant.pk]
         insufficient_stocks, reserved_items = _create_stock_reservations(
             line,
-            variants_map[line.variant_id],
+            line_variant,
+            quantity,
             stock_reservations,
             quantity_allocation_for_stocks,
             quantity_reservation_for_stocks,
@@ -191,13 +212,13 @@ def reserve_stocks(
 def _create_stock_reservations(
     line: "CheckoutLine",
     variant: "ProductVariant",
+    quantity: int,
     stocks: list[StockData],
     quantity_allocation_for_stocks: dict,
     quantity_reservation_for_stocks: dict,
     insufficient_stocks: list[InsufficientStockData],
     reserved_until: datetime.datetime,
 ) -> tuple[list[InsufficientStockData], list[Reservation]]:
-    quantity = line.quantity
     quantity_reserved = 0
     reservations = []
     for stock_data in stocks:
@@ -226,6 +247,11 @@ def _create_stock_reservations(
                     quantity_reserved=quantity_to_reserve,
                     reserved_until=reserved_until,
                 )
+            )
+
+            # the following lines may need the same stock
+            quantity_reservation_for_stocks[stock_data.pk] = (
+                quantity_reserved_in_stock + quantity_to_reserve
             )
 
             quantity_reserved += quantity_to_reserve

@@ -73,10 +73,12 @@ from ..channel.dataloaders.by_order import ChannelByOrderIdLoader
 from ..channel.dataloaders.by_self import ChannelByIdLoader
 from ..channel.types import Channel
 from ..checkout.utils import prevent_sync_event_circular_query
+from ..core import ResolveInfo, SaleorContext
 from ..core.connection import CountableConnection
 from ..core.context import ChannelContext
 from ..core.descriptions import (
     ADDED_IN_323,
+    ADDED_IN_324,
     DEPRECATED_IN_3X_INPUT,
     DEPRECATED_LEGACY_PAYMENTS,
     PREVIEW_FEATURE,
@@ -152,6 +154,7 @@ from ..tax.types import TaxClass
 from ..warehouse.types import Allocation, Stock, Warehouse
 from .dataloaders import (
     AllocationsByOrderLineIdLoader,
+    BundleComponentsByOrderLineIdLoader,
     FulfillmentByIdLoader,
     FulfillmentLinesByFulfillmentIdLoader,
     FulfillmentLinesByIdLoader,
@@ -163,6 +166,7 @@ from .dataloaders import (
     OrderGrantedRefundByIdLoader,
     OrderGrantedRefundLinesByOrderGrantedRefundIdLoader,
     OrderGrantedRefundsByOrderIdLoader,
+    OrderLineBundleComponentByIdLoader,
     OrderLineByIdLoader,
     OrderLinesByOrderIdLoader,
     OrderPriceCalculationByOrderIdAndWebhookSyncLoader,
@@ -860,6 +864,14 @@ class FulfillmentLine(
         lambda: OrderLine,
         description="The order line to which the fulfillment line is related.",
     )
+    bundle_component = graphene.Field(
+        lambda: OrderLineBundleComponent,
+        description=(
+            "The component of the bundle, when it was fulfilled separately. In that "
+            "case `quantity` is the number of the component items. The field value is "
+            "`null` for whole bundles and other products." + ADDED_IN_324
+        ),
+    )
     reason = graphene.String(
         description="Reason for returning this fulfillment line." + ADDED_IN_323,
     )
@@ -891,6 +903,16 @@ class FulfillmentLine(
             OrderLineByIdLoader(info.context)
             .load(root.node.order_line_id)
             .then(_wrap_with_sync_webhook_control_context)
+        )
+
+    @staticmethod
+    def resolve_bundle_component(
+        root: SyncWebhookControlContext[models.FulfillmentLine], info: ResolveInfo
+    ):
+        if not root.node.bundle_component_id:
+            return None
+        return OrderLineBundleComponentByIdLoader(info.context).load(
+            root.node.bundle_component_id
         )
 
     @staticmethod
@@ -1092,6 +1114,98 @@ class Fulfillment(
         )
 
 
+def load_visible_variant(context: SaleorContext, variant_id: int, order_id: UUID):
+    """Load the ordered variant, or `None` when the requestor can't access it."""
+
+    def requestor_has_access_to_variant(data):
+        variant, channel = data
+
+        requester = get_user_or_app_from_context(context)
+        has_required_permission = has_one_of_permissions(
+            requester, ALL_PRODUCTS_PERMISSIONS
+        )
+        if has_required_permission:
+            return ChannelContext(node=variant, channel_slug=channel.slug)
+
+        def product_is_available(product_channel_listing):
+            if product_channel_listing and product_channel_listing.is_visible:
+                return ChannelContext(node=variant, channel_slug=channel.slug)
+            return None
+
+        return (
+            ProductChannelListingByProductIdAndChannelSlugLoader(context)
+            .load((variant.product_id, channel.slug))
+            .then(product_is_available)
+        )
+
+    variant = ProductVariantByIdLoader(context).load(variant_id)
+    channel = ChannelByOrderIdLoader(context).load(order_id)
+
+    return Promise.all([variant, channel]).then(requestor_has_access_to_variant)
+
+
+class OrderLineBundleComponent(ModelObjectType[models.OrderLineBundleComponent]):
+    id = graphene.GlobalID(
+        required=True, description="ID of the component of the ordered bundle."
+    )
+    option_name = graphene.String(
+        required=True, description="Name of the option that the item was chosen for."
+    )
+    product_name = graphene.String(
+        required=True, description="Name of the product of the component."
+    )
+    variant_name = graphene.String(
+        required=True, description="Name of the product variant of the component."
+    )
+    product_sku = graphene.String(description="SKU of the product variant.")
+    variant = graphene.Field(
+        ProductVariant,
+        description=(
+            "The ordered product variant. The field value is `null` when the variant "
+            "has been deleted. Requires one of the following permissions to include "
+            "the unpublished items: "
+            f"{', '.join([p.name for p in ALL_PRODUCTS_PERMISSIONS])}."
+        ),
+    )
+    quantity = graphene.Int(
+        required=True, description="Quantity of the component in a single bundle."
+    )
+    quantity_fulfilled = graphene.Int(
+        required=True,
+        description=(
+            "Quantity of the component fulfilled for the whole order line, both "
+            "separately and in whole bundles."
+        ),
+    )
+    unit_price = graphene.Field(
+        Money,
+        required=True,
+        description="Price of a single item, included in the price of the bundle.",
+    )
+
+    class Meta:
+        description = "Represents the component of the ordered bundle." + ADDED_IN_324
+        doc_category = DOC_CATEGORY_ORDERS
+        interfaces = [relay.Node]
+        model = models.OrderLineBundleComponent
+
+    @staticmethod
+    @traced_resolver
+    def resolve_variant(root: models.OrderLineBundleComponent, info: ResolveInfo):
+        variant_id = root.variant_id
+        if not variant_id:
+            return None
+        return (
+            OrderLineByIdLoader(info.context)
+            .load(root.order_line_id)
+            .then(
+                lambda order_line: load_visible_variant(
+                    info.context, variant_id, order_line.order_id
+                )
+            )
+        )
+
+
 class OrderLine(
     SyncWebhookControlContextModelObjectType[ModelObjectType[models.OrderLine]]
 ):
@@ -1111,7 +1225,11 @@ class OrderLine(
         required=True, description="Number of variant items ordered."
     )
     quantity_fulfilled = graphene.Int(
-        required=True, description="Number of variant items fulfilled."
+        required=True,
+        description=(
+            "Number of variant items fulfilled. For bundles, the number of bundles "
+            "with all components fulfilled."
+        ),
     )
     tax_rate = graphene.Float(
         required=True, description="Rate of tax applied on product variant."
@@ -1254,6 +1372,21 @@ class OrderLine(
     )
     is_gift = graphene.Boolean(
         description="Determine if the line is a gift." + PREVIEW_FEATURE,
+    )
+    is_bundle = graphene.Boolean(
+        required=True,
+        description=(
+            "Determines if the line was ordered as a bundle. Doesn't change when the "
+            "variant is modified afterwards." + ADDED_IN_324
+        ),
+    )
+    bundle_components = NonNullList(
+        OrderLineBundleComponent,
+        required=True,
+        description=(
+            "Components chosen for the bundle, stored as they were when the order was "
+            "placed. Empty when the line is not a bundle." + ADDED_IN_324
+        ),
     )
     discounts = NonNullList(
         "saleor.graphql.discount.types.discounts.OrderLineDiscount",
@@ -1504,36 +1637,18 @@ class OrderLine(
     @staticmethod
     @traced_resolver
     def resolve_variant(root: SyncWebhookControlContext[models.OrderLine], info):
-        context = info.context
         order_line = root.node
         if not order_line.variant_id:
             return None
+        return load_visible_variant(
+            info.context, order_line.variant_id, order_line.order_id
+        )
 
-        def requestor_has_access_to_variant(data):
-            variant, channel = data
-
-            requester = get_user_or_app_from_context(context)
-            has_required_permission = has_one_of_permissions(
-                requester, ALL_PRODUCTS_PERMISSIONS
-            )
-            if has_required_permission:
-                return ChannelContext(node=variant, channel_slug=channel.slug)
-
-            def product_is_available(product_channel_listing):
-                if product_channel_listing and product_channel_listing.is_visible:
-                    return ChannelContext(node=variant, channel_slug=channel.slug)
-                return None
-
-            return (
-                ProductChannelListingByProductIdAndChannelSlugLoader(context)
-                .load((variant.product_id, channel.slug))
-                .then(product_is_available)
-            )
-
-        variant = ProductVariantByIdLoader(context).load(order_line.variant_id)
-        channel = ChannelByOrderIdLoader(context).load(order_line.order_id)
-
-        return Promise.all([variant, channel]).then(requestor_has_access_to_variant)
+    @staticmethod
+    def resolve_bundle_components(
+        root: SyncWebhookControlContext[models.OrderLine], info
+    ):
+        return BundleComponentsByOrderLineIdLoader(info.context).load(root.node.pk)
 
     @staticmethod
     def resolve_allocations(root: SyncWebhookControlContext[models.OrderLine], info):

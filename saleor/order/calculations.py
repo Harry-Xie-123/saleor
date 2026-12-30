@@ -46,6 +46,7 @@ from ..tax.utils import (
 )
 from . import ORDER_EDITABLE_STATUS, OrderStatus
 from .base_calculations import base_order_line_total, calculate_prices
+from .bundles import refresh_bundle_components_prices
 from .fetch import (
     EditableOrderLineInfo,
     fetch_draft_order_lines_info,
@@ -723,7 +724,7 @@ def refresh_order_base_prices_and_discounts(
     initial_cheapest_line = get_the_cheapest_line(lines_info)
 
     # update prices based on the latest channel listing prices
-    _set_channel_listing_prices(lines_info_to_update)
+    _set_channel_listing_prices(lines_info_to_update, order.channel_id)
     # update prices based on the latest catalogue promotions
     refresh_order_line_discount_objects_for_catalogue_promotions(lines_info_to_update)
     # update manual line discount object amount based on the new listing prices
@@ -771,11 +772,21 @@ def refresh_order_base_prices_and_discounts(
     return lines_info
 
 
-def _set_channel_listing_prices(lines_info: list[EditableOrderLineInfo]):
+def _set_channel_listing_prices(
+    lines_info: list[EditableOrderLineInfo], channel_id: int
+):
+    components_prices = refresh_bundle_components_prices(
+        [line_info.line for line_info in lines_info], channel_id
+    )
     for line_info in lines_info:
         line = line_info.line
         channel_listing = line_info.channel_listing
-        if channel_listing and channel_listing.price_amount:
+        if line.is_bundle:
+            if channel_listing and channel_listing.price_amount is not None:
+                price_amount = channel_listing.price_amount + components_prices[line.pk]
+                line.undiscounted_base_unit_price_amount = price_amount
+                line.base_unit_price_amount = price_amount
+        elif channel_listing and channel_listing.price_amount:
             line.undiscounted_base_unit_price_amount = channel_listing.price_amount
             line.base_unit_price_amount = channel_listing.price_amount
 

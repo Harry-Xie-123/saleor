@@ -2,6 +2,7 @@ import graphene
 from django.core.exceptions import ValidationError
 
 from ....checkout.actions import call_checkout_info_event
+from ....checkout.bundles import get_bundles_demand_after_change
 from ....checkout.error_codes import CheckoutErrorCode
 from ....checkout.fetch import (
     fetch_checkout_info,
@@ -24,9 +25,11 @@ from ...core.types import CheckoutError, NonNullList
 from ...core.utils import WebhookEventInfo
 from ...core.validators import validate_variants_available_in_channel
 from ...plugins.dataloaders import get_plugin_manager_promise
+from ...product.bundle_selections import resolve_bundles_from_input
 from ...product.types import ProductVariant
 from ...site.dataloaders import get_site_promise
 from ..types import Checkout
+from .bundles import CHECKOUT_BUNDLE_ERROR_CODES
 from .checkout_create import CheckoutLineInput
 from .utils import (
     check_lines_quantity,
@@ -107,6 +110,9 @@ class CheckoutLinesAdd(BaseMutation):
             delivery_method_info=delivery_method_info,
             existing_lines=lines,
             check_reservations=is_reservation_enabled(site.settings),
+            bundles_demand=get_bundles_demand_after_change(
+                lines or [], checkout_lines_data, variants, replace=False
+            ),
             calculate_stocks_with_shipping_zones=site.settings.use_legacy_shipping_zone_stock_availability,
         )
 
@@ -177,8 +183,8 @@ class CheckoutLinesAdd(BaseMutation):
         validate_price_override_reason(checkout_lines_data, lines)
 
         variants_ids_to_validate = {
-            variant.id
-            for variant, line_data in zip(variants, checkout_lines_data, strict=False)
+            int(line_data.variant_id)
+            for line_data in checkout_lines_data
             if line_data.quantity_to_update and line_data.quantity != 0
         }
         # validate variant only when line quantity is bigger than 0
@@ -237,7 +243,12 @@ class CheckoutLinesAdd(BaseMutation):
         existing_lines_info, _ = fetch_checkout_lines(
             checkout, skip_lines_with_unavailable_variants=False
         )
-        input_lines_data = cls._get_grouped_lines_data(lines, existing_lines_info)
+        bundles = resolve_bundles_from_input(
+            lines, checkout.channel_id, CHECKOUT_BUNDLE_ERROR_CODES
+        )
+        input_lines_data = cls._get_grouped_lines_data(
+            lines, existing_lines_info, bundles
+        )
         cls.clean_input(
             info,
             checkout,
@@ -287,5 +298,5 @@ class CheckoutLinesAdd(BaseMutation):
         return cls.get_nodes_or_error(variant_ids, "variant_id", ProductVariant)
 
     @classmethod
-    def _get_grouped_lines_data(cls, lines, existing_lines_info):
-        return group_lines_input_on_add(lines, existing_lines_info)
+    def _get_grouped_lines_data(cls, lines, existing_lines_info, bundles):
+        return group_lines_input_on_add(lines, existing_lines_info, bundles)

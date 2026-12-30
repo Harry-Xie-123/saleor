@@ -304,6 +304,8 @@ def update_undiscounted_unit_price_for_lines(lines: Iterable["CheckoutLineInfo"]
     for line_info in lines:
         if not line_info.channel_listing or not line_info.channel_listing.is_sellable:
             continue
+        if line_info.bundle and not line_info.bundle.is_available:
+            continue
 
         line_info.line.undiscounted_unit_price = line_info.undiscounted_unit_price
 
@@ -316,6 +318,8 @@ def update_prior_unit_price_for_lines(lines: Iterable["CheckoutLineInfo"]):
     for line_info in lines:
         listing = line_info.channel_listing
         if not listing:
+            continue
+        if line_info.bundle and not line_info.bundle.is_available:
             continue
 
         # Updating amount instead of Money to avoid overriding currency with None

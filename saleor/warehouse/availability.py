@@ -21,6 +21,7 @@ from .models import Reservation, Stock, StockQuerySet
 from .reservations import get_listings_reservations
 
 if TYPE_CHECKING:
+    from ..checkout.bundles import BundlesDemand
     from ..checkout.fetch import CheckoutLineInfo
     from ..checkout.models import CheckoutLine
     from ..order.models import OrderLine
@@ -252,6 +253,7 @@ def check_stock_quantity_bulk(
     existing_lines: list["CheckoutLineInfo"] | None = None,
     replace=False,
     check_reservations: bool = False,
+    check_quantity_limits: bool = True,
     database_connection_name: str = settings.DATABASE_CONNECTION_DEFAULT_NAME,
 ):
     """Validate if there is stock available for given variants in given country.
@@ -321,7 +323,8 @@ def check_stock_quantity_bulk(
         )
 
         if quantity > 0:
-            _check_quantity_limits(variant, quantity, global_quantity_limit)
+            if check_quantity_limits:
+                _check_quantity_limits(variant, quantity, global_quantity_limit)
 
             if not variant.track_inventory:
                 continue
@@ -342,6 +345,45 @@ def check_stock_quantity_bulk(
 
     if insufficient_stocks:
         raise InsufficientStock(insufficient_stocks)
+
+
+def check_bundles_quantity(
+    demand: "BundlesDemand",
+    country_code: str,
+    channel_slug: str,
+    global_quantity_limit: int | None,
+    *,
+    include_shipping_zones: bool,
+    delivery_method_info: Optional["DeliveryMethodBase"] = None,
+    additional_filter_lookup: dict[str, Any] | None = None,
+    existing_lines: list["CheckoutLineInfo"] | None = None,
+    check_reservations: bool = False,
+):
+    """Validate the quantity limits of bundles and the stocks of their components.
+
+    :raises InsufficientStock: when there is not enough items in stock for a component.
+    """
+    for variant, quantity in demand.bundles.items():
+        _check_quantity_limits(variant, quantity, global_quantity_limit)
+
+    if not demand.components:
+        return
+
+    check_stock_quantity_bulk(
+        demand.components.keys(),
+        country_code,
+        demand.components.values(),
+        channel_slug,
+        None,
+        include_shipping_zones=include_shipping_zones,
+        delivery_method_info=delivery_method_info,
+        additional_filter_lookup=additional_filter_lookup,
+        existing_lines=existing_lines,
+        # the demand already includes quantities from the existing lines
+        replace=True,
+        check_reservations=check_reservations,
+        check_quantity_limits=False,
+    )
 
 
 def _get_variants_channel_availability_info(

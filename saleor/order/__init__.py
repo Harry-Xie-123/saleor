@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..page.models import Page
-    from .models import FulfillmentLine
+    from .models import FulfillmentLine, OrderLineBundleComponent
 
 
 class OrderStatus:
@@ -307,6 +307,9 @@ class FulfillmentLineData:
     replace: bool = False
     reason: str | None = None
     reason_reference: "Page | None" = None
+    # Set to process a single component out of the bundles fulfilled as a whole. In that
+    # case the quantity is the quantity of the component.
+    bundle_component: "OrderLineBundleComponent | None" = None
 
 
 class StockUpdatePolicy:

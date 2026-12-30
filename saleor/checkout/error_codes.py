@@ -35,6 +35,8 @@ class CheckoutErrorCode(Enum):
     NON_REMOVABLE_GIFT_LINE = "non_removable_gift_line"
     SHIPPING_CHANGE_FORBIDDEN = "shipping_change_forbidden"
     MISSING_ADDRESS_DATA = "missing_address_data"
+    BUNDLE_SELECTION_REQUIRED = "bundle_selection_required"
+    INVALID_BUNDLE_SELECTION = "invalid_bundle_selection"
 
 
 class OrderCreateFromCheckoutErrorCode(Enum):
@@ -69,3 +71,4 @@ class CheckoutCreateFromOrderUnavailableVariantErrorCode(Enum):
     PRODUCT_NOT_PUBLISHED = "product_not_published"
     QUANTITY_GREATER_THAN_LIMIT = "quantity_greater_than_limit"
     INSUFFICIENT_STOCK = "insufficient_stock"
+    BUNDLE_SELECTION_REQUIRED = "bundle_selection_required"

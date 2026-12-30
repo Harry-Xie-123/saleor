@@ -26,6 +26,7 @@ from ...product.dataloaders import (
 )
 from ...tax.dataloaders import TaxClassByVariantIdLoader, TaxConfigurationByChannelId
 from ...warehouse.dataloaders import WarehouseByIdLoader
+from .bundles import BundleInfoByCheckoutLineLoader, BundleLineKey
 from .models import CheckoutByTokenLoader, CheckoutLinesByCheckoutTokenLoader
 from .promotion_rule_infos import VariantPromotionRuleInfoByCheckoutLineIdLoader
 
@@ -222,6 +223,7 @@ class CheckoutLinesInfoByCheckoutTokenLoader(
                     channels,
                     checkout_lines_discounts,
                     variant_promotion_rules_info,
+                    bundles,
                 ) = results
                 variants_map = dict(zip(variants_pks, variants, strict=False))
                 products_map = dict(zip(variants_pks, products, strict=False))
@@ -238,6 +240,8 @@ class CheckoutLinesInfoByCheckoutTokenLoader(
                 rules_info_map = dict(
                     zip(lines_pks, variant_promotion_rules_info, strict=False)
                 )
+
+                bundles_map = dict(zip(lines_pks, bundles, strict=False))
 
                 lines_info_map = defaultdict(list)
                 voucher_infos_map = {
@@ -270,6 +274,7 @@ class CheckoutLinesInfoByCheckoutTokenLoader(
                                 rules_info=rules_info_map[line.id],
                                 voucher=None,
                                 voucher_code=None,
+                                bundle=bundles_map[line.id],
                             )
                             for line in lines
                         ]
@@ -329,6 +334,15 @@ class CheckoutLinesInfoByCheckoutTokenLoader(
                 self.context
             ).load_many(variant_ids_channel_ids)
 
+            line_keys_map = {
+                line.id: BundleLineKey(line.id, line.variant_id, checkout.channel_id)
+                for checkout, lines in zip(checkouts, checkout_lines, strict=False)
+                for line in lines
+            }
+            bundles = BundleInfoByCheckoutLineLoader(self.context).load_many(
+                [line_keys_map[line_pk] for line_pk in lines_pks]
+            )
+
             channels = ChannelByIdLoader(self.context).load_many(channel_pks)
             return Promise.all(
                 [
@@ -342,6 +356,7 @@ class CheckoutLinesInfoByCheckoutTokenLoader(
                     channels,
                     checkout_lines_discounts,
                     variant_promotion_rules_info,
+                    bundles,
                 ]
             ).then(with_variants_products_collections)
 

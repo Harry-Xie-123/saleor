@@ -13,7 +13,12 @@ from django_stubs_ext import WithAnnotations
 from promise import Promise
 
 from ...channel.models import Channel
-from ...product.models import ProductVariantChannelListing
+from ...product.bundles import get_max_bundle_quantity
+from ...product.models import (
+    ProductVariantBundleItem,
+    ProductVariantBundleOption,
+    ProductVariantChannelListing,
+)
 from ...warehouse import WarehouseClickAndCollectOption
 from ...warehouse.models import (
     ChannelWarehouse,
@@ -26,6 +31,7 @@ from ...warehouse.models import (
 from ...warehouse.reservations import is_reservation_enabled
 from ..channel.dataloaders.by_self import ChannelBySlugLoader
 from ..core.dataloaders import DataLoader
+from ..product.dataloaders.bundles import BundleOptionsByVariantIdLoader
 from ..shipping.dataloaders import (
     ShippingZonesByChannelIdLoader,
     ShippingZonesByCountryLoader,
@@ -149,7 +155,7 @@ class AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader(
 
         # Return the quantities after capping them at the maximum quantity allowed in
         # checkout. This prevent users from tracking the store's precise stock levels.
-        global_quantity_limit = site.settings.limit_quantity_per_checkout
+        global_quantity_limit = self.get_quantity_limit(site)
         return [
             (
                 variant_id,
@@ -157,6 +163,10 @@ class AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader(
             )
             for variant_id in variant_ids
         ]
+
+    @staticmethod
+    def get_quantity_limit(site: Site) -> int | None:
+        return site.settings.limit_quantity_per_checkout
 
     def get_warehouse_shipping_zones(self, country_code, channel_slug):
         """Get the WarehouseShippingZone instances for a given channel and country."""
@@ -374,6 +384,21 @@ class AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader(
         return quantity_map
 
 
+class ComponentQuantityByVariantIdCountryCodeAndChannelSlugLoader(
+    AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader
+):
+    """Calculate the quantity of a bundle component, without the checkout limit.
+
+    The limit refers to bundles, which may need more than one item each.
+    """
+
+    context_key = "component_quantity_by_productvariant_and_country"
+
+    @staticmethod
+    def get_quantity_limit(site: Site) -> int | None:
+        return None
+
+
 class StocksWithAvailableQuantityByProductVariantIdCountryCodeAndChannelLoader(
     DataLoader[VariantIdCountryCodeChannelSlug, Iterable[Stock]]
 ):
@@ -581,6 +606,10 @@ class AvailableQuantityByProductVariantIdAndChannelSlugLoader(
 
     context_key = "available_quantity_by_productvariant_and_channel"
 
+    @staticmethod
+    def get_quantity_limit(site: Site) -> int | None:
+        return site.settings.limit_quantity_per_checkout
+
     def prepare_stocks_reservations_map(self, variant_ids, site):
         """Prepare stock id to quantity reserved map for provided variant ids."""
         stocks_reservations: defaultdict[int, int] = defaultdict(int)
@@ -605,7 +634,7 @@ class AvailableQuantityByProductVariantIdAndChannelSlugLoader(
                 all_variant_ids, site
             )
 
-            global_quantity_limit = site.settings.limit_quantity_per_checkout
+            global_quantity_limit = self.get_quantity_limit(site)
 
             results = []
             for stocks in stocks_per_key:
@@ -632,6 +661,144 @@ class AvailableQuantityByProductVariantIdAndChannelSlugLoader(
         )
         site_promise = get_site_promise(self.context)
         return Promise.all([stocks_promise, site_promise]).then(with_stocks_and_site)
+
+
+class ComponentQuantityByVariantIdAndChannelSlugLoader(
+    AvailableQuantityByProductVariantIdAndChannelSlugLoader
+):
+    """Calculate the quantity of a bundle component, without the checkout limit.
+
+    The limit refers to bundles, which may need more than one item each.
+    """
+
+    context_key = "component_quantity_by_productvariant_and_channel"
+
+    @staticmethod
+    def get_quantity_limit(site: Site) -> int | None:
+        return None
+
+
+class AvailableQuantityWithBundlesLoader(
+    DataLoader[VariantIdCountryCodeChannelSlug, int | None]
+):
+    """Calculate available quantity for any variant, including bundles.
+
+    A bundle is available in the highest quantity that a single set of choices can
+    supply from the stocks of the components. The result is `None` when a bundle isn't
+    limited by any stock and there is no limit of quantity per checkout.
+    """
+
+    context_key = "available_quantity_with_bundles"
+
+    def batch_load(self, keys: Iterable[VariantIdCountryCodeChannelSlug]):
+        def with_options_and_site(data):
+            options_per_key, site = data
+            ordinary_keys = [
+                key
+                for key, options in zip(keys, options_per_key, strict=True)
+                if not options
+            ]
+            tracked_keys = {
+                (item.variant_id, country_code, channel_slug)
+                for (_, country_code, channel_slug), options in zip(
+                    keys, options_per_key, strict=True
+                )
+                for option in options
+                for item in option.items.all()
+                if item.variant.track_inventory
+            }
+            component_keys = list(tracked_keys)
+
+            def with_quantities(quantities):
+                ordinary_quantities, component_quantities = quantities
+                results = dict(zip(ordinary_keys, ordinary_quantities, strict=True))
+                components_map = dict(
+                    zip(component_keys, component_quantities, strict=True)
+                )
+                limit = site.settings.limit_quantity_per_checkout
+                for key, options in zip(keys, options_per_key, strict=True):
+                    if options:
+                        results[key] = self.get_bundle_quantity(
+                            key, options, components_map, limit
+                        )
+                return [results[key] for key in keys]
+
+            return Promise.all(
+                [
+                    self.load_quantities(site, ordinary_keys, is_component=False),
+                    self.load_quantities(site, component_keys, is_component=True),
+                ]
+            ).then(with_quantities)
+
+        return Promise.all(
+            [
+                BundleOptionsByVariantIdLoader(self.context).load_many(
+                    [variant_id for variant_id, _, _ in keys]
+                ),
+                get_site_promise(self.context),
+            ]
+        ).then(with_options_and_site)
+
+    def load_quantities(
+        self,
+        site: Site,
+        keys: list[VariantIdCountryCodeChannelSlug],
+        *,
+        is_component: bool,
+    ) -> Promise[list[int]]:
+        if site.settings.use_legacy_shipping_zone_stock_availability:
+            country_loader = (
+                ComponentQuantityByVariantIdCountryCodeAndChannelSlugLoader
+                if is_component
+                else AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader
+            )
+            return country_loader(self.context).load_many(keys)
+        channel_loader = (
+            ComponentQuantityByVariantIdAndChannelSlugLoader
+            if is_component
+            else AvailableQuantityByProductVariantIdAndChannelSlugLoader
+        )
+        return channel_loader(self.context).load_many(
+            [(variant_id, channel_slug) for variant_id, _, channel_slug in keys]
+        )
+
+    @staticmethod
+    def get_bundle_quantity(
+        key: VariantIdCountryCodeChannelSlug,
+        options: list[ProductVariantBundleOption],
+        component_quantities: dict[VariantIdCountryCodeChannelSlug, int],
+        limit: int | None,
+    ) -> int | None:
+        _, country_code, channel_slug = key
+        required_options = []
+        available_quantities: dict[int, int | None] = {}
+        for option in options:
+            if not option.is_required:
+                continue
+            items = [
+                item
+                for item in option.items.all()
+                if not channel_slug or is_item_sellable(item, channel_slug)
+            ]
+            required_options.append(items)
+            for item in items:
+                available_quantities[item.variant_id] = (
+                    component_quantities[(item.variant_id, country_code, channel_slug)]
+                    if item.variant.track_inventory
+                    else None
+                )
+        quantity = get_max_bundle_quantity(required_options, available_quantities)
+        if quantity is None:
+            return limit
+        return quantity if limit is None else min(quantity, limit)
+
+
+def is_item_sellable(item: ProductVariantBundleItem, channel_slug: str) -> bool:
+    """Check if the component can be chosen in the channel."""
+    return any(
+        listing.channel.slug == channel_slug and listing.is_sellable
+        for listing in item.variant.channel_listings.all()
+    )
 
 
 class StocksWithAvailableQuantityByProductVariantIdAndChannelSlugLoader(

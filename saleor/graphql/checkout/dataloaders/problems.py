@@ -3,6 +3,7 @@ from collections.abc import Iterable
 
 from promise import Promise
 
+from ....checkout.bundles import get_line_demand
 from ....checkout.models import CheckoutDelivery
 from ....checkout.problems import (
     CHANNEL_SLUG,
@@ -61,13 +62,18 @@ class CheckoutLinesProblemsByCheckoutIdLoader(
             }
             for lines in checkout_lines:
                 for line in lines:
-                    variant_data_set.add(
-                        (
-                            line.variant.id,
-                            line.channel.slug,
-                            checkout_infos_map[line.line.checkout_id].checkout.country,
+                    for _, variant, _ in get_line_demand(
+                        line.line, line.variant, line.bundle
+                    ):
+                        variant_data_set.add(
+                            (
+                                variant.id,
+                                line.channel.slug,
+                                checkout_infos_map[
+                                    line.line.checkout_id
+                                ].checkout.country,
+                            )
                         )
-                    )
                     product_data_set.add(
                         (
                             line.product.id,

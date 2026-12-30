@@ -15,6 +15,11 @@ from django.utils import timezone
 from prices import Money
 
 from ....checkout import models
+from ....checkout.bundles import (
+    BundleInfo,
+    BundlesDemand,
+    fetch_bundles_for_lines,
+)
 from ....checkout.delivery_context import is_shipping_required
 from ....checkout.error_codes import CheckoutErrorCode
 from ....checkout.fetch import CheckoutLineInfo
@@ -30,7 +35,10 @@ from ....discount.utils.promotion import (
 from ....permission.enums import CheckoutPermissions
 from ....product import models as product_models
 from ....product.models import ProductChannelListing, ProductVariant
-from ....warehouse.availability import check_stock_and_preorder_quantity_bulk
+from ....warehouse.availability import (
+    check_bundles_quantity,
+    check_stock_and_preorder_quantity_bulk,
+)
 from ...core import ResolveInfo
 from ...core.descriptions import ADDED_IN_323
 from ...core.validators import validate_one_of_args_is_in_mutation
@@ -59,6 +67,8 @@ class CheckoutLineData:
     custom_price_reason_to_update: bool = False
     metadata_list: list = field(default_factory=list)
     force_new_line: bool = False
+    # components chosen for the line, `None` when the variant isn't a bundle
+    bundle: BundleInfo | None = None
 
 
 def mark_checkout_deliveries_as_stale_if_needed(
@@ -105,6 +115,7 @@ def check_lines_quantity(
     existing_lines=None,
     replace=False,
     check_reservations=False,
+    bundles_demand: BundlesDemand | None = None,
 ):
     """Clean quantities and check if stock is sufficient for each checkout line.
 
@@ -112,6 +123,8 @@ def check_lines_quantity(
     but if this validation is used for updating existing checkout lines,
     allow_zero_quantities can be set to True
     and checkout lines with this quantity can be later removed.
+    Variants that are bundles don't have their own stock. Instead, the components
+    from the `bundles_demand` are checked.
     """
 
     for quantity in quantities:
@@ -134,11 +147,17 @@ def check_lines_quantity(
                     )
                 }
             )
+    bundles_demand = bundles_demand or BundlesDemand({}, {})
+    variants_quantities = [
+        (variant, quantity)
+        for variant, quantity in zip(variants, quantities, strict=True)
+        if variant not in bundles_demand.bundles
+    ]
     try:
         check_stock_and_preorder_quantity_bulk(
-            variants,
+            [variant for variant, _ in variants_quantities],
             country,
-            quantities,
+            [quantity for _, quantity in variants_quantities],
             channel_slug,
             global_quantity_limit,
             delivery_method_info=delivery_method_info,
@@ -147,12 +166,29 @@ def check_lines_quantity(
             check_reservations=check_reservations,
             include_shipping_zones=calculate_stocks_with_shipping_zones,
         )
+        check_bundles_quantity(
+            bundles_demand,
+            country,
+            channel_slug,
+            global_quantity_limit,
+            include_shipping_zones=calculate_stocks_with_shipping_zones,
+            delivery_method_info=delivery_method_info,
+            existing_lines=existing_lines,
+            check_reservations=check_reservations,
+        )
     except InsufficientStock as e:
         errors = [
             ValidationError(
                 f"Could not add items {item.variant}. "
                 f"Only {max(item.available_quantity, 0)} remaining in stock.",
                 code=e.code.value,
+                params={
+                    "variants": [
+                        graphene.Node.to_global_id("ProductVariant", item.variant.pk)
+                    ]
+                    if item.variant
+                    else []
+                },
             )
             for item in e.items
         ]
@@ -300,18 +336,29 @@ def get_checkout(
     return checkout
 
 
+def _get_new_line_key(variant_db_id: str, bundle: BundleInfo | None) -> str:
+    """Return the key that is the same for the input lines that should be merged."""
+    if bundle is None:
+        return variant_db_id
+    item_ids = ",".join(str(item_id) for item_id in sorted(bundle.item_ids or []))
+    return f"{variant_db_id}:{item_ids}"
+
+
 def group_lines_input_on_add(
-    lines: list[dict[str, Any]], existing_lines_info=None
+    lines: list[dict[str, Any]],
+    existing_lines_info=None,
+    bundles: list[BundleInfo | None] | None = None,
 ) -> list[CheckoutLineData]:
     """Return list od CheckoutLineData objects.
 
     Lines data provided in CheckoutLineInput will be grouped depending on
-    provided parameters.
+    provided parameters. `bundles` contains the bundle chosen in each input line.
     """
+    bundles = bundles or [None] * len(lines)
     grouped_checkout_lines_data: list[CheckoutLineData] = []
     checkout_lines_data_map: dict[str, CheckoutLineData] = defaultdict(CheckoutLineData)
 
-    for line in lines:
+    for line, bundle in zip(lines, bundles, strict=True):
         variant_id = cast(str, line.get("variant_id"))
         force_new_line = line.get("force_new_line")
         metadata_list_from_input = line.get("metadata", [])
@@ -326,6 +373,7 @@ def group_lines_input_on_add(
                 variant_id=variant_db_id,
                 metadata_list=metadata_list_from_input,
                 force_new_line=True,
+                bundle=bundle,
             )
             grouped_checkout_lines_data.append(line_data)
         else:
@@ -333,11 +381,13 @@ def group_lines_input_on_add(
 
             try:
                 line_db_id = find_line_id_when_variant_parameter_used(
-                    variant_db_id, existing_lines_info
+                    variant_db_id, existing_lines_info, bundle
                 )
 
                 if not line_db_id:
-                    line_data = checkout_lines_data_map[variant_db_id]
+                    line_data = checkout_lines_data_map[
+                        _get_new_line_key(variant_db_id, bundle)
+                    ]
 
                     line_data.variant_id = variant_db_id
                 else:
@@ -348,12 +398,15 @@ def group_lines_input_on_add(
                         line_db_id, existing_lines_info
                     )
 
+                line_data.bundle = bundle
                 line_data.metadata_list += metadata_list_from_input
 
             # when variant already exist in multiple lines then create a new line
             except ValidationError:
                 line_data = CheckoutLineData(
-                    variant_id=variant_db_id, metadata_list=metadata_list_from_input
+                    variant_id=variant_db_id,
+                    metadata_list=metadata_list_from_input,
+                    bundle=bundle,
                 )
                 grouped_checkout_lines_data.append(line_data)
 
@@ -383,18 +436,25 @@ def group_lines_input_on_add(
 
 
 def group_lines_input_data_on_update(
-    lines: list[dict[str, Any]], existing_lines_info=None
+    lines: list[dict[str, Any]],
+    existing_lines_info=None,
+    bundles: list[BundleInfo | None] | None = None,
 ) -> list[CheckoutLineData]:
     """Return list od CheckoutLineData objects.
 
     This function is used in CheckoutLinesUpdate mutation.
     Lines data provided in CheckoutLineUpdateInput will be grouped depending on
-    provided parameters.
+    provided parameters. `bundles` contains the bundle chosen in each input line.
     """
+    bundles = bundles or [None] * len(lines)
+    existing_bundles = {
+        str(line_info.line.pk): line_info.bundle
+        for line_info in existing_lines_info or []
+    }
     grouped_checkout_lines_data: list[CheckoutLineData] = []
     checkout_lines_data_map: dict[str, CheckoutLineData] = defaultdict(CheckoutLineData)
 
-    for line in lines:
+    for line, bundle in zip(lines, bundles, strict=True):
         variant_id = cast(str, line.get("variant_id"))
         line_id = cast(str, line.get("line_id"))
         metadata_list_from_input = line.get("metadata", [])
@@ -406,18 +466,21 @@ def group_lines_input_data_on_update(
         if variant_id:
             _, variant_db_id = graphene.Node.from_global_id(variant_id)
             line_db_id = find_line_id_when_variant_parameter_used(
-                variant_db_id, existing_lines_info
+                variant_db_id, existing_lines_info, bundle
             )
 
         if not line_db_id:
-            line_data = checkout_lines_data_map[variant_db_id]  # type: ignore[index]
+            line_key = _get_new_line_key(cast(str, variant_db_id), bundle)
+            line_data = checkout_lines_data_map[line_key]
             line_data.variant_id = variant_db_id
+            line_data.bundle = bundle
         else:
             line_data = checkout_lines_data_map[line_db_id]
             line_data.line_id = line_db_id
             line_data.variant_id = find_variant_id_when_line_parameter_used(
                 line_db_id, existing_lines_info
             )
+            line_data.bundle = existing_bundles.get(line_db_id)
 
         if (quantity := line.get("quantity")) is not None:
             line_data.quantity += quantity
@@ -522,16 +585,26 @@ def validate_price_override_reason(
 
 
 def find_line_id_when_variant_parameter_used(
-    variant_db_id: str, lines_info: list[CheckoutLineInfo]
+    variant_db_id: str,
+    lines_info: list[CheckoutLineInfo],
+    bundle: BundleInfo | None = None,
 ) -> None | str:
     """Return line id when variantId parameter was used.
 
+    The lines with a bundle are matched only when they have the same choices.
     If variant exists in multiple lines error will be returned.
     """
     if not lines_info:
         return None
 
     line_info = list(filter(lambda x: (x.variant.pk == int(variant_db_id)), lines_info))
+
+    if bundle is not None:
+        line_info = [
+            info
+            for info in line_info
+            if info.bundle and info.bundle.item_ids == bundle.item_ids
+        ]
 
     if not line_info:
         return None
@@ -625,12 +698,15 @@ def _set_checkout_base_subtotal_and_total_on_checkout_creation(
             channel_id=checkout.channel_id,
         ).values_list("variant_id", "discounted_price_amount", "price_amount")
     }
+    bundles = fetch_bundles_for_lines(checkout.lines.all(), checkout.channel_id)
     subtotal = Decimal(0)
     for line in checkout.lines.all():
         if price_amount := line.price_override:
             price = price_amount
         else:
             price = variant_id_to_discounted_price.get(line.variant_id) or Decimal(0)
+            if bundle := bundles.get(line.pk):
+                price += bundle.components_price_amount
         subtotal += price * line.quantity
     checkout.base_subtotal = Money(subtotal, checkout.currency)
     # base total and subtotal is the same, as there is no option to set the

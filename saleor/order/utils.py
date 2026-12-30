@@ -3,6 +3,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Optional, cast
+from uuid import UUID
 
 import graphene
 from django.conf import settings
@@ -62,9 +63,22 @@ from . import (
     events,
 )
 from .base_calculations import base_order_total
+from .bundles import (
+    create_bundle_component_instances,
+    expand_bundle_lines,
+    get_components_by_line,
+    get_components_demand,
+    get_unfulfilled_quantity,
+    get_units_per_bundle,
+)
 from .error_codes import OrderErrorCode
 from .fetch import OrderLineInfo, fetch_draft_order_lines_info
-from .models import Order, OrderGrantedRefund, OrderLine
+from .models import (
+    Order,
+    OrderGrantedRefund,
+    OrderLine,
+    OrderLineBundleComponent,
+)
 
 if TYPE_CHECKING:
     from ..app.models import App
@@ -115,9 +129,13 @@ def recalculate_order_weight(order: Order, *, save: bool = False):
     Either manually call `order.save()` after, or pass `save=True`.
     """
     weight = zero_weight()
-    for line in order.lines.all():
+    lines = list(order.lines.all())
+    components = get_components_demand(lines)
+    for line in lines:
         if line.variant:
             weight += line.variant.get_weight() * line.quantity
+        for variant, quantity in components.get(line.pk, []):
+            weight += variant.get_weight() * quantity * line.quantity
     weight.unit = order.weight.unit
     order.weight = weight
     if save:
@@ -126,8 +144,22 @@ def recalculate_order_weight(order: Order, *, save: bool = False):
 
 def _calculate_quantity_including_returns(order):
     lines = list(order.lines.all())
-    total_quantity = sum([line.quantity for line in lines])
-    quantity_fulfilled = sum([line.quantity_fulfilled for line in lines])
+    # The components of bundles can be fulfilled and returned separately, so each of
+    # them is counted instead of the bundle.
+    components = get_components_by_line(lines)
+    units_per_line = {
+        line_id: get_units_per_bundle(line_components)
+        for line_id, line_components in components.items()
+    }
+    total_quantity = sum(
+        line.quantity * units_per_line.get(line.pk, 1) for line in lines
+    )
+    quantity_fulfilled = sum(
+        sum(component.quantity_fulfilled for component in components[line.pk])
+        if line.pk in components
+        else line.quantity_fulfilled
+        for line in lines
+    )
     quantity_returned = 0
     quantity_replaced = 0
     quantity_awaiting_approval = 0
@@ -137,12 +169,14 @@ def _calculate_quantity_including_returns(order):
             FulfillmentStatus.RETURNED,
             FulfillmentStatus.REFUNDED_AND_RETURNED,
         ]:
-            quantity_returned += fulfillment.get_total_quantity()
+            quantity_returned += _get_fulfillment_units(fulfillment, units_per_line)
         # count replaced quantity for order
         elif fulfillment.status == FulfillmentStatus.REPLACED:
-            quantity_replaced += fulfillment.get_total_quantity()
+            quantity_replaced += _get_fulfillment_units(fulfillment, units_per_line)
         elif fulfillment.status == FulfillmentStatus.WAITING_FOR_APPROVAL:
-            quantity_awaiting_approval += fulfillment.get_total_quantity()
+            quantity_awaiting_approval += _get_fulfillment_units(
+                fulfillment, units_per_line
+            )
 
     # Subtract the replace quantity as it shouldn't be taken into consideration for
     # calculating the order status
@@ -153,6 +187,16 @@ def _calculate_quantity_including_returns(order):
         quantity_fulfilled,
         quantity_returned,
         quantity_awaiting_approval,
+    )
+
+
+def _get_fulfillment_units(fulfillment, units_per_line: dict[UUID, int]) -> int:
+    """Return the quantity of items, where bundles are counted by their components."""
+    return sum(
+        line.quantity
+        if line.bundle_component_id
+        else line.quantity * units_per_line.get(line.order_line_id, 1)
+        for line in fulfillment.lines.all()
     )
 
 
@@ -240,6 +284,7 @@ def create_order_line(
     price_override = line_data.price_override
     is_price_overridden = price_override is not None
     rules_info = line_data.rules_info
+    bundle = line_data.bundle
 
     product = variant.product
     channel_listing = variant.channel_listings.get(channel=channel)
@@ -256,6 +301,11 @@ def create_order_line(
         channel_listing,
         price_override=price_override,
     )
+    if bundle and not is_price_overridden:
+        # catalogue promotions discount only the price of the bundle itself
+        components_price = Money(bundle.components_price_amount, order.currency)
+        untaxed_unit_price += components_price
+        untaxed_undiscounted_price += components_price
     unit_price = TaxedMoney(net=untaxed_unit_price, gross=untaxed_unit_price)
     undiscounted_unit_price = TaxedMoney(
         net=untaxed_undiscounted_price, gross=untaxed_undiscounted_price
@@ -291,9 +341,11 @@ def create_order_line(
         translated_variant_name=translated_variant_name,
         product_sku=variant.sku,
         product_variant_id=variant.get_global_id(),
-        is_shipping_required=variant.is_shipping_required(),
+        is_shipping_required=variant.is_shipping_required()
+        or bool(bundle and bundle.is_shipping_required),
         product_type_id=product.product_type_id,
         is_gift_card=variant.is_gift_card(),
+        is_bundle=bundle is not None,
         quantity=quantity,
         unit_price=unit_price,
         undiscounted_unit_price=undiscounted_unit_price,
@@ -306,6 +358,11 @@ def create_order_line(
         draft_base_price_expire_at=price_expiration_date,
         **get_tax_class_kwargs_for_order_line(tax_class),
     )
+
+    if bundle:
+        OrderLineBundleComponent.objects.bulk_create(
+            create_bundle_component_instances(line, bundle)
+        )
 
     unit_discount = line.undiscounted_unit_price - line.unit_price
     if unit_discount.gross and rules_info:
@@ -538,7 +595,7 @@ def _update_allocations_for_line(
         return
 
     if old_quantity < new_quantity:
-        if not get_order_lines_with_track_inventory([line_info]):
+        if not get_order_lines_with_track_inventory(expand_bundle_lines([line_info])):
             return
         line_info.quantity = new_quantity - old_quantity
         calculate_stocks_with_shipping_zones = (
@@ -665,10 +722,33 @@ def restock_fulfillment_lines(fulfillment, warehouse):
     Return products to stocks and update order lines quantity fulfilled values.
     """
     order_lines = []
+    components = get_components_demand(line.order_line for line in fulfillment)
     for line in fulfillment:
-        if line.order_line.variant and line.order_line.variant.track_inventory:
+        if component := line.bundle_component:
+            if component.variant and component.variant.track_inventory:
+                increase_stock(
+                    line.order_line,
+                    warehouse,
+                    line.quantity,
+                    allocate=True,
+                    variant=component.variant,
+                )
+        elif line.order_line.is_bundle:
+            for variant, quantity in components[line.order_line_id]:
+                if variant.track_inventory:
+                    increase_stock(
+                        line.order_line,
+                        warehouse,
+                        quantity * line.quantity,
+                        allocate=True,
+                        variant=variant,
+                    )
+        elif line.order_line.variant and line.order_line.variant.track_inventory:
             increase_stock(line.order_line, warehouse, line.quantity, allocate=True)
         order_line = line.order_line
+        if order_line.is_bundle:
+            # recalculated from the fulfillment lines, when the fulfillment is canceled
+            continue
         order_line.quantity_fulfilled -= line.quantity
         order_lines.append(order_line)
     OrderLine.objects.bulk_update(order_lines, ["quantity_fulfilled"])
@@ -1256,6 +1336,47 @@ def order_info_for_logs(order: Order, lines: Iterable[OrderLine]):
             for line_info in lines_info
         ],
     }
+
+
+def clean_bundle_quantities(
+    order_lines: Iterable[OrderLine],
+    bundles_quantities: dict[UUID, int],
+    components_quantities: dict[int, int],
+):
+    """Check if the components needed for the fulfillment are not fulfilled yet.
+
+    `bundles_quantities` maps the order line to the quantity of whole bundles and
+    `components_quantities` maps the component to the quantity fulfilled separately.
+    """
+    order_lines = list(order_lines)
+    components = get_components_by_line(order_lines)
+    for order_line in order_lines:
+        bundles_quantity = bundles_quantities.get(order_line.pk, 0)
+        if order_line.pk not in components:
+            clean_order_line_quantities([order_line], [[bundles_quantity]])
+            continue
+        for component in components[order_line.pk]:
+            quantity = bundles_quantity * component.quantity
+            quantity += components_quantities.get(component.pk, 0)
+            quantity_unfulfilled = get_unfulfilled_quantity(order_line, component)
+            if quantity > quantity_unfulfilled:
+                raise ValidationError(
+                    {
+                        "order_line_id": ValidationError(
+                            f"Only {quantity_unfulfilled} "
+                            f"item{pluralize(quantity_unfulfilled)} of {component} "
+                            "remaining to fulfill.",
+                            code=OrderErrorCode.FULFILL_ORDER_LINE.value,
+                            params={
+                                "order_lines": [
+                                    graphene.Node.to_global_id(
+                                        "OrderLine", order_line.pk
+                                    )
+                                ]
+                            },
+                        )
+                    }
+                )
 
 
 def clean_order_line_quantities(order_lines, quantities_for_lines):

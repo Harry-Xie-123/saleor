@@ -8,13 +8,20 @@ from ..discount.models import OrderDiscount
 from ..order.models import Fulfillment, FulfillmentLine, Order, OrderLine
 from ..payment.models import Payment
 from . import OrderEvents, OrderEventsEmails
-from .models import OrderEvent
+from .models import OrderEvent, OrderLineBundleComponent
 
 if TYPE_CHECKING:
     from uuid import UUID
 
 
 def _line_per_quantity_to_line_object(quantity, line):
+    if isinstance(line, OrderLineBundleComponent):
+        # the event about a single component of the bundle
+        return {
+            "quantity": quantity,
+            "line_pk": line.order_line_id,
+            "item": str(line),
+        }
     return {"quantity": quantity, "line_pk": line.pk, "item": str(line)}
 
 
@@ -615,7 +622,7 @@ def order_returned_event(
     order: Order,
     user: User | None,
     app: App | None,
-    returned_lines: list[tuple[int, OrderLine]],
+    returned_lines: list[tuple[int, OrderLine | OrderLineBundleComponent]],
 ):
     return OrderEvent.objects.create(
         order=order,
@@ -652,7 +659,7 @@ def fulfillment_refunded_event(
     order: Order,
     user: User | None,
     app: App | None,
-    refunded_lines: list[tuple[int, OrderLine]],
+    refunded_lines: list[tuple[int, OrderLine | OrderLineBundleComponent]],
     amount: Decimal,
     shipping_costs_included: bool,
 ):

@@ -12,22 +12,34 @@ from ...core.exceptions import InsufficientStock
 from ...discount.interface import VariantPromotionRuleInfo
 from ...discount.models import NotApplicable
 from ...discount.utils.voucher import validate_voucher_in_order
+from ...order.bundles import (
+    ComponentDemand,
+    get_components_by_line,
+    get_components_demand,
+)
 from ...order.delivery_context import (
     get_valid_shipping_methods_for_order,
     is_shipping_required,
 )
 from ...order.error_codes import OrderErrorCode
 from ...order.utils import get_total_quantity
-from ...product.models import Product, ProductChannelListing, ProductVariant
+from ...product.models import (
+    Product,
+    ProductChannelListing,
+    ProductVariant,
+    ProductVariantChannelListing,
+)
 from ...shipping.interface import ShippingMethodData
 from ...shipping.utils import convert_to_shipping_method_data
 from ...warehouse.availability import check_stock_and_preorder_quantity
 from ..core.validators import validate_variants_available_in_channel
+from ..product.bundle_selections import BundleErrorCodes
 
 if TYPE_CHECKING:
     from ...account.models import User
     from ...app.models import App
     from ...channel.models import Channel
+    from ...checkout.bundles import BundleInfo
     from ...order.models import Order, OrderLine
 
 from dataclasses import dataclass
@@ -43,6 +55,14 @@ class OrderLineData:
     price_override: Decimal | None = None
     quantity: int = 0
     rules_info: Iterable[VariantPromotionRuleInfo] | None = None
+    bundle: Optional["BundleInfo"] = None
+
+
+ORDER_BUNDLE_ERROR_CODES = BundleErrorCodes(
+    selection_required=OrderErrorCode.BUNDLE_SELECTION_REQUIRED,
+    invalid_selection=OrderErrorCode.INVALID_BUNDLE_SELECTION,
+    unavailable_component=OrderErrorCode.NOT_AVAILABLE_IN_CHANNEL,
+)
 
 
 def validate_total_quantity(lines: Iterable["OrderLine"], errors: T_ERRORS):
@@ -180,6 +200,8 @@ def validate_order_lines(
     calculate_stocks_with_shipping_zones: bool,
     database_connection_name: str = settings.DATABASE_CONNECTION_DEFAULT_NAME,
 ):
+    lines = list(lines)
+    components = get_components_demand(lines, database_connection_name)
     for line in lines:
         if line.variant is None:
             errors["lines"].append(
@@ -188,13 +210,22 @@ def validate_order_lines(
                     code=OrderErrorCode.NOT_FOUND.value,
                 )
             )
-        elif line.variant.track_inventory:
+            continue
+
+        demand = (
+            components[line.pk]
+            if line.is_bundle
+            else [ComponentDemand(line.variant, 1)]
+        )
+        for variant, quantity in demand:
+            if not variant.track_inventory:
+                continue
             try:
                 check_stock_and_preorder_quantity(
-                    line.variant,
+                    variant,
                     country,
                     channel.slug,
-                    line.quantity,
+                    quantity * line.quantity,
                     order_line=line,
                     database_connection_name=database_connection_name,
                     include_shipping_zones=calculate_stocks_with_shipping_zones,
@@ -303,6 +334,54 @@ def validate_variant_channel_listings(
     validate_variants_available_in_channel(
         variant_ids, channel.id, OrderErrorCode.NOT_AVAILABLE_IN_CHANNEL.value
     )
+
+
+def validate_bundle_components(
+    channel: "Channel",
+    lines: Iterable["OrderLine"],
+    errors: T_ERRORS,
+    database_connection_name: str = settings.DATABASE_CONNECTION_DEFAULT_NAME,
+):
+    """Check if components of the bundles still exist and are sold in the channel."""
+    components = [
+        component
+        for line_components in get_components_by_line(
+            lines, database_connection_name
+        ).values()
+        for component in line_components
+    ]
+    if not components:
+        return
+    if any(component.variant_id is None for component in components):
+        errors["lines"].append(
+            ValidationError(
+                "Could not create orders with non-existing components of bundles.",
+                code=OrderErrorCode.NOT_FOUND.value,
+            )
+        )
+    variant_ids = {
+        component.variant_id for component in components if component.variant_id
+    }
+    sellable_variant_ids = {
+        listing.variant_id
+        for listing in ProductVariantChannelListing.objects.using(
+            database_connection_name
+        ).filter(channel_id=channel.id, variant_id__in=variant_ids)
+        if listing.is_sellable
+    }
+    if not_sellable_variant_ids := variant_ids - sellable_variant_ids:
+        errors["lines"].append(
+            ValidationError(
+                "Can't finalize draft with components not available in the channel.",
+                code=OrderErrorCode.NOT_AVAILABLE_IN_CHANNEL.value,
+                params={
+                    "variants": [
+                        graphene.Node.to_global_id("ProductVariant", variant_id)
+                        for variant_id in sorted(not_sellable_variant_ids)
+                    ]
+                },
+            )
+        )
 
 
 def validate_product_is_available_for_purchase(
@@ -414,6 +493,7 @@ def validate_draft_order(
         channel, lines, errors, database_connection_name
     )
     validate_variants_is_available(channel, lines, errors, database_connection_name)
+    validate_bundle_components(channel, lines, errors, database_connection_name)
     _validate_voucher(order, lines, channel, errors)
 
     def raise_errors(_):

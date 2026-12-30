@@ -40,6 +40,38 @@ else:
     StockWithTotalAvailableQuantity = "Stock"
 
 
+def _get_lines_demand(
+    lines_qs: QuerySet[CheckoutLine] | QuerySet[OrderLine], channel_id: int
+) -> dict[int | None, int]:
+    """Return the total quantity of each variant, whose stocks are needed by lines.
+
+    The bundles are replaced by their components. The result is empty when none of
+    the lines needs any stock.
+    """
+    # circular import
+    from ..checkout.bundles import get_lines_demand
+    from ..order.bundles import get_components_demand
+
+    demand: dict[int | None, int] = defaultdict(int)
+    if lines_qs.model is CheckoutLine:
+        checkout_lines = cast(QuerySet[CheckoutLine], lines_qs)
+        for _, variant, quantity in get_lines_demand(
+            checkout_lines.select_related("variant"), channel_id, lines_qs.db
+        ):
+            demand[variant.pk] += quantity
+        return demand
+
+    order_lines = list(cast(QuerySet[OrderLine], lines_qs))
+    components = get_components_demand(order_lines, lines_qs.db)
+    for line in order_lines:
+        if not line.is_bundle:
+            demand[line.variant_id] += line.quantity
+            continue
+        for variant, quantity in components[line.pk]:
+            demand[variant.pk] += quantity * line.quantity
+    return demand
+
+
 class WarehouseQueryset(models.QuerySet["Warehouse"]):
     def for_channel(self, channel_id: int):
         WarehouseChannel = Channel.warehouses.through
@@ -130,9 +162,13 @@ class WarehouseQueryset(models.QuerySet["Warehouse"]):
         ):
             return self._for_channel_click_and_collect(channel_id)
 
+        variant_ids = _get_lines_demand(lines_qs, channel_id).keys()
+        if not variant_ids:
+            return self._for_channel_click_and_collect(channel_id)
+
         warehouses_for_channel = self.for_channel(channel_id)
         stocks_qs = Stock.objects.filter(
-            product_variant_id__in=lines_qs.values("variant_id"),
+            product_variant_id__in=variant_ids,
         ).order_by()
         warehouses_with_stock_available = (
             warehouses_for_channel._cc_points_for_stocks(stocks_qs)
@@ -140,9 +176,7 @@ class WarehouseQueryset(models.QuerySet["Warehouse"]):
             .only("id")
         )
 
-        number_of_variants = len(
-            set(lines_qs.order_by().values_list("variant_id", flat=True))
-        )
+        number_of_variants = len(variant_ids)
         # Find out warehouses that can cover the order from a single warehouse
         warehouse_ids = []
         for warehouse in warehouses_with_stock_available:
@@ -187,9 +221,9 @@ class WarehouseQueryset(models.QuerySet["Warehouse"]):
 
         # prepare the mapping of variant_id to total quantity of this variant
         # in the order
-        line_variant_id_to_total_qty: dict[int | None, int] = defaultdict(int)
-        for line in lines_qs:
-            line_variant_id_to_total_qty[line.variant_id] += line.quantity
+        line_variant_id_to_total_qty = _get_lines_demand(lines_qs, channel_id)
+        if not line_variant_id_to_total_qty:
+            return self._for_channel_click_and_collect(channel_id)
 
         number_of_variants = len(line_variant_id_to_total_qty)
         warehouses_for_channel = self.for_channel(channel_id)
@@ -197,7 +231,7 @@ class WarehouseQueryset(models.QuerySet["Warehouse"]):
         # Fetch the stocks for the variants in the order
         stocks_qs = (
             Stock.objects.using(self.db)
-            .filter(Exists(lines_qs.filter(variant_id=OuterRef("product_variant_id"))))
+            .filter(product_variant_id__in=line_variant_id_to_total_qty.keys())
             .annotate_available_quantity()
         )
 

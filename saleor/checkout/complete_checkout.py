@@ -48,8 +48,9 @@ from ..graphql.checkout.utils import (
 from ..order import OrderOrigin, OrderStatus
 from ..order import delivery_context as order_delivery_context
 from ..order.actions import order_created
+from ..order.bundles import create_bundle_component_instances
 from ..order.fetch import OrderInfo, OrderLineInfo
-from ..order.models import Order, OrderLine
+from ..order.models import Order, OrderLine, OrderLineBundleComponent
 from ..order.notifications import send_order_confirmation
 from ..order.search import prepare_order_search_vector_value
 from ..order.utils import (
@@ -67,7 +68,10 @@ from ..tax.calculations import get_taxed_undiscounted_price
 from ..tax.utils import (
     get_tax_class_kwargs_for_order_line,
 )
-from ..warehouse.availability import check_stock_and_preorder_quantity_bulk
+from ..warehouse.availability import (
+    check_bundles_quantity,
+    check_stock_and_preorder_quantity_bulk,
+)
 from ..warehouse.management import allocate_preorders, allocate_stocks
 from ..warehouse.models import Reservation, Stock
 from ..warehouse.reservations import is_reservation_enabled
@@ -79,6 +83,7 @@ from .base_calculations import (
     calculate_undiscounted_base_line_total_price,
     calculate_undiscounted_base_line_unit_price,
 )
+from .bundles import get_bundles_demand, get_lines_info_demand
 from .calculations import fetch_checkout_data
 from .checkout_cleaner import (
     _validate_gift_cards,
@@ -86,6 +91,7 @@ from .checkout_cleaner import (
     clean_checkout_payment,
     clean_checkout_shipping,
 )
+from .delivery_context import is_shipping_required
 from .fetch import (
     CheckoutInfo,
     CheckoutLineInfo,
@@ -394,11 +400,12 @@ def _create_line_for_order(
         product_sku=variant.sku,
         product_variant_id=variant.get_global_id(),
         product_type_id=checkout_line_info.product.product_type_id,
-        is_shipping_required=variant.is_shipping_required(),
+        is_shipping_required=is_shipping_required([checkout_line_info]),
         is_gift_card=variant.is_gift_card(),
         quantity=quantity,
         variant=variant,
         is_gift=checkout_line.is_gift,
+        is_bundle=checkout_line_info.bundle is not None,
         unit_price=unit_price,  # money field not supported by mypy_django_plugin
         undiscounted_unit_price=undiscounted_unit_price,  # money field not supported by mypy_django_plugin # noqa: E501
         undiscounted_total_price=undiscounted_total_price,  # money field not supported by mypy_django_plugin # noqa: E501
@@ -443,6 +450,11 @@ def _create_line_for_order(
         variant=variant,
         warehouse_pk=checkout_info.get_delivery_method_info().warehouse_pk,
         line_discounts=line_discounts,
+        bundle_components=(
+            create_bundle_component_instances(line, checkout_line_info.bundle)
+            if checkout_line_info.bundle
+            else None
+        ),
     )
 
     return line_info
@@ -590,10 +602,13 @@ def _create_lines_for_order(
     variants = []
     quantities = []
     products = []
+    ordinary_variants = []
     for line_info in lines:
         variants.append(line_info.variant)
-        quantities.append(line_info.line.quantity)
         products.append(line_info.product)
+        if line_info.bundle is None:
+            ordinary_variants.append(line_info.variant)
+            quantities.append(line_info.line.quantity)
 
     products_translation = (
         ProductTranslation.objects.filter(
@@ -620,7 +635,7 @@ def _create_lines_for_order(
     )
     include_shipping_zones = site_settings.use_legacy_shipping_zone_stock_availability
     check_stock_and_preorder_quantity_bulk(
-        variants,
+        ordinary_variants,
         country_code,
         quantities,
         checkout_info.channel.slug,
@@ -629,6 +644,17 @@ def _create_lines_for_order(
         additional_filter_lookup=additional_warehouse_lookup,
         existing_lines=lines,
         replace=True,
+        check_reservations=True,
+        include_shipping_zones=include_shipping_zones,
+    )
+    check_bundles_quantity(
+        get_bundles_demand(lines),
+        country_code,
+        checkout_info.channel.slug,
+        global_quantity_limit=None,
+        delivery_method_info=checkout_info.get_delivery_method_info(),
+        additional_filter_lookup=additional_warehouse_lookup,
+        existing_lines=lines,
         check_reservations=True,
         include_shipping_zones=include_shipping_zones,
     )
@@ -830,15 +856,18 @@ def _create_order(
 
     order_lines: list[OrderLine] = []
     order_line_discounts: list[OrderLineDiscount] = []
+    bundle_components: list[OrderLineBundleComponent] = []
     for line_info in order_lines_info:
         line = line_info.line
         line.order_id = order.pk
         order_lines.append(line)
         if discounts := line_info.line_discounts:
             order_line_discounts.extend(discounts)
+        bundle_components.extend(line_info.bundle_components or [])
 
     OrderLine.objects.bulk_create(order_lines)
     OrderLineDiscount.objects.bulk_create(order_line_discounts)
+    OrderLineBundleComponent.objects.bulk_create(bundle_components)
 
     country_code = checkout_info.get_country()
     additional_warehouse_lookup = (
@@ -1273,15 +1302,18 @@ def _create_order_lines_from_checkout_lines(
     )
     order_lines = []
     order_line_discounts: list[OrderLineDiscount] = []
+    bundle_components: list[OrderLineBundleComponent] = []
     for line_info in order_lines_info:
         line = line_info.line
         line.order_id = order_pk
         order_lines.append(line)
         if discounts := line_info.line_discounts:
             order_line_discounts.extend(discounts)
+        bundle_components.extend(line_info.bundle_components or [])
 
     OrderLine.objects.bulk_create(order_lines)
     OrderLineDiscount.objects.bulk_create(order_line_discounts)
+    OrderLineBundleComponent.objects.bulk_create(bundle_components)
 
     return list(order_lines_info)
 
@@ -2009,7 +2041,8 @@ def _reserve_stocks_without_availability_check(
     Due to unlocking rows, for the time of external payment call, it prevents users
     ordering the same product, in the same time, which is out of stock.
     """
-    variants = [line.variant for line in lines]
+    demand = get_lines_info_demand(lines)
+    variants = [variant for _, variant, _ in demand]
     stocks = Stock.objects.get_variants_stocks(
         channel_slug=checkout_info.channel.slug,
         products_variants=variants,
@@ -2019,15 +2052,15 @@ def _reserve_stocks_without_availability_check(
     variants_stocks_map = {stock.product_variant_id: stock for stock in stocks}
 
     reservations = []
-    for line in lines:
-        if line.variant.id in variants_stocks_map:
+    for line, variant, quantity in demand:
+        if variant.id in variants_stocks_map:
             reservations.append(
                 Reservation(
-                    quantity_reserved=line.line.quantity,
+                    quantity_reserved=quantity,
                     reserved_until=timezone.now()
                     + datetime.timedelta(seconds=settings.RESERVE_DURATION),
-                    stock=variants_stocks_map[line.variant.id],
-                    checkout_line=line.line,
+                    stock=variants_stocks_map[variant.id],
+                    checkout_line=line,
                 )
             )
     Reservation.objects.bulk_create(reservations)

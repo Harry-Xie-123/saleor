@@ -8,12 +8,13 @@ from ....core.exceptions import InsufficientStock
 from ....order import models as order_models
 from ....order.actions import OrderFulfillmentLineInfo, create_fulfillments
 from ....order.error_codes import OrderErrorCode
-from ....order.utils import clean_order_line_quantities
+from ....order.utils import clean_bundle_quantities, clean_order_line_quantities
 from ....permission.enums import OrderPermissions
 from ....webhook.event_types import WebhookEventAsyncType
 from ...app.dataloaders import get_app_promise
 from ...core import ResolveInfo
 from ...core.context import SyncWebhookControlContext
+from ...core.descriptions import ADDED_IN_324
 from ...core.doc_category import DOC_CATEGORY_ORDERS
 from ...core.mutations import BaseMutation
 from ...core.types import BaseInputObjectType, NonNullList, OrderError
@@ -21,13 +22,16 @@ from ...core.utils import WebhookEventInfo, get_duplicated_values
 from ...plugins.dataloaders import get_plugin_manager_promise
 from ...site.dataloaders import get_site_promise
 from ...warehouse.types import Warehouse
-from ..types import Fulfillment, Order, OrderLine
+from ..types import Fulfillment, Order, OrderLine, OrderLineBundleComponent
 from ..utils import prepare_insufficient_stock_order_validation_errors
 
 
 class OrderFulfillStockInput(BaseInputObjectType):
     quantity = graphene.Int(
-        description="The number of line items to be fulfilled from given warehouse.",
+        description=(
+            "The number of line items to be fulfilled from given warehouse. The number "
+            "of component items, when `bundleComponentId` is provided."
+        ),
         required=True,
     )
     warehouse = graphene.ID(
@@ -42,6 +46,13 @@ class OrderFulfillStockInput(BaseInputObjectType):
 class OrderFulfillLineInput(BaseInputObjectType):
     order_line_id = graphene.ID(
         description="The ID of the order line.", name="orderLineId"
+    )
+    bundle_component_id = graphene.ID(
+        required=False,
+        description=(
+            "The ID of the component of the ordered bundle. Provide it to fulfill only "
+            "this component instead of whole bundles." + ADDED_IN_324
+        ),
     )
     stocks = NonNullList(
         OrderFulfillStockInput,
@@ -125,8 +136,88 @@ class OrderFulfill(BaseMutation):
         ]
 
     @classmethod
-    def clean_lines(cls, order_lines, quantities_for_lines):
-        clean_order_line_quantities(order_lines, quantities_for_lines)
+    def clean_lines(cls, order_lines, components, quantities_for_lines):
+        """Check if the requested quantities are still to be fulfilled.
+
+        A bundle may be provided many times, as a whole and by its components.
+        """
+        ordinary_lines = []
+        ordinary_lines_quantities = []
+        bundle_lines = {}
+        bundles_quantities: dict[UUID, int] = defaultdict(int)
+        components_quantities: dict[int, int] = defaultdict(int)
+        for order_line, component, quantities in zip(
+            order_lines, components, quantities_for_lines, strict=True
+        ):
+            if not order_line.is_bundle:
+                ordinary_lines.append(order_line)
+                ordinary_lines_quantities.append(quantities)
+                continue
+            bundle_lines[order_line.pk] = order_line
+            if component:
+                components_quantities[component.pk] += sum(quantities)
+            else:
+                bundles_quantities[order_line.pk] += sum(quantities)
+        clean_order_line_quantities(ordinary_lines, ordinary_lines_quantities)
+        clean_bundle_quantities(
+            bundle_lines.values(), bundles_quantities, components_quantities
+        )
+
+    @classmethod
+    def get_order_lines(cls, lines_ids):
+        """Return the order line for each id, which may be repeated."""
+        unique_ids = list(dict.fromkeys(lines_ids))
+        order_lines = cls.get_nodes_or_error(
+            unique_ids,
+            field="lines",
+            only_type=OrderLine,
+            qs=order_models.OrderLine.objects.select_related("variant"),
+        )
+        order_lines_map = dict(zip(unique_ids, order_lines, strict=False))
+        return [order_lines_map[line_id] for line_id in lines_ids]
+
+    @classmethod
+    def get_bundle_components(cls, lines, order_lines):
+        """Return the component to fulfill for each line, `None` for whole products."""
+        components_ids = [
+            cls.get_global_id_or_error(
+                line["bundle_component_id"],
+                only_type=OrderLineBundleComponent,
+                field="bundle_component_id",
+            )
+            if line.get("bundle_component_id")
+            else None
+            for line in lines
+        ]
+        components_map = {
+            str(component.pk): component
+            for component in order_models.OrderLineBundleComponent.objects.filter(
+                pk__in=[pk for pk in components_ids if pk]
+            ).select_related("variant")
+        }
+        components = []
+        for component_id, order_line in zip(components_ids, order_lines, strict=True):
+            component = components_map.get(component_id or "")
+            if component_id and (
+                not component or component.order_line_id != order_line.pk
+            ):
+                raise ValidationError(
+                    {
+                        "bundle_component_id": ValidationError(
+                            "The component doesn't belong to the order line.",
+                            code=OrderErrorCode.NOT_FOUND.value,
+                            params={
+                                "order_lines": [
+                                    graphene.Node.to_global_id(
+                                        "OrderLine", order_line.pk
+                                    )
+                                ]
+                            },
+                        )
+                    }
+                )
+            components.append(component)
+        return components
 
     @classmethod
     def check_warehouses_for_duplicates(cls, warehouse_ids):
@@ -144,8 +235,17 @@ class OrderFulfill(BaseMutation):
                 )
 
     @classmethod
-    def check_lines_for_duplicates(cls, lines_ids):
-        duplicates = get_duplicated_values(lines_ids)
+    def check_lines_for_duplicates(cls, lines):
+        # different components of the same bundle can be fulfilled at once
+        duplicates = [
+            line_id
+            for line_id, _ in get_duplicated_values(
+                [
+                    (line["order_line_id"], line.get("bundle_component_id"))
+                    for line in lines
+                ]
+            )
+        ]
         if duplicates:
             raise ValidationError(
                 {
@@ -214,15 +314,11 @@ class OrderFulfill(BaseMutation):
         ]
 
         lines_ids = [line["order_line_id"] for line in lines]
-        cls.check_lines_for_duplicates(lines_ids)
-        order_lines = cls.get_nodes_or_error(
-            lines_ids,
-            field="lines",
-            only_type=OrderLine,
-            qs=order_models.OrderLine.objects.select_related("variant"),
-        )
+        cls.check_lines_for_duplicates(lines)
+        order_lines = cls.get_order_lines(lines_ids)
+        components = cls.get_bundle_components(lines, order_lines)
 
-        cls.clean_lines(order_lines, quantities_for_lines)
+        cls.clean_lines(order_lines, components, quantities_for_lines)
 
         if site.settings.fulfillment_auto_approve:
             cls.check_lines_for_preorder(order_lines)
@@ -232,7 +328,9 @@ class OrderFulfill(BaseMutation):
         lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = (
             defaultdict(list)
         )
-        for line, order_line in zip(lines, order_lines, strict=False):
+        for line, order_line, component in zip(
+            lines, order_lines, components, strict=True
+        ):
             for stock in line["stocks"]:
                 if stock["quantity"] > 0:
                     warehouse_pk = UUID(
@@ -240,9 +338,13 @@ class OrderFulfill(BaseMutation):
                             stock["warehouse"], only_type=Warehouse, field="warehouse"
                         )
                     )
-                    lines_for_warehouses[warehouse_pk].append(
-                        {"order_line": order_line, "quantity": stock["quantity"]}
-                    )
+                    line_info: OrderFulfillmentLineInfo = {
+                        "order_line": order_line,
+                        "quantity": stock["quantity"],
+                    }
+                    if component:
+                        line_info["bundle_component"] = component
+                    lines_for_warehouses[warehouse_pk].append(line_info)
 
         data["order_lines"] = order_lines
         data["lines_for_warehouses"] = lines_for_warehouses

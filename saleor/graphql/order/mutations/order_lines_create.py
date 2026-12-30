@@ -5,10 +5,17 @@ from django.core.exceptions import ValidationError
 
 from ....account.models import User
 from ....app.models import App
+from ....checkout.bundles import BundleInfo
+from ....core.exceptions import InsufficientStock
 from ....core.taxes import TaxError
 from ....core.tracing import traced_atomic_transaction
 from ....order import events
 from ....order import models as order_models
+from ....order.bundles import (
+    find_lines_with_choices,
+    get_bundle_choices,
+    get_components_by_line,
+)
 from ....order.error_codes import OrderErrorCode
 from ....order.fetch import OrderLineInfo, fetch_order_lines
 from ....order.lock_objects import order_qs_select_for_update
@@ -29,10 +36,12 @@ from ...core.doc_category import DOC_CATEGORY_ORDERS
 from ...core.mutations import BaseMutation
 from ...core.types import NonNullList, OrderError
 from ...plugins.dataloaders import get_plugin_manager_promise
+from ...product.bundle_selections import resolve_bundles_from_input
 from ...product.types import ProductVariant
 from ...site.dataloaders import get_site_promise
 from ..types import Order, OrderLine
 from ..utils import (
+    ORDER_BUNDLE_ERROR_CODES,
     OrderLineData,
     validate_product_is_published_in_channel,
     validate_variant_channel_listings,
@@ -75,16 +84,16 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
         data: list,
         existing_lines_info: list[OrderLineInfo],
         variant_rule_map: dict[str, VariantData],
+        bundles: list[BundleInfo | None],
     ):
         grouped_lines_data: list[OrderLineData] = []
-        lines_data_map: dict[str, OrderLineData] = defaultdict(OrderLineData)
+        lines_data_map: dict[tuple, OrderLineData] = defaultdict(OrderLineData)
 
-        variants_from_existing_lines = [
-            line_info.line.variant_id for line_info in existing_lines_info
-        ]
+        existing_lines = [line_info.line for line_info in existing_lines_info]
+        existing_components = get_components_by_line(existing_lines)
 
         invalid_ids = []
-        for input_line in data:
+        for input_line, bundle in zip(data, bundles, strict=True):
             variant_id: str = input_line["variant_id"]
             force_new_line = input_line["force_new_line"]
             variant_rule_data = variant_rule_map[variant_id]
@@ -93,7 +102,11 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
 
             custom_price = input_line.get("price")
             if quantity > 0:
-                if force_new_line or variants_from_existing_lines.count(variant.pk) > 1:
+                choices = get_bundle_choices(bundle)
+                matching_lines = find_lines_with_choices(
+                    existing_lines, existing_components, variant.pk, choices
+                )
+                if force_new_line or len(matching_lines) > 1:
                     grouped_lines_data.append(
                         OrderLineData(
                             variant_id=str(variant.id),
@@ -101,24 +114,21 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
                             quantity=quantity,
                             price_override=custom_price,
                             rules_info=variant_rule_data.rules_info,
+                            bundle=bundle,
                         )
                     )
                 else:
-                    line_id = cls._find_line_id_for_variant_if_exist(
-                        variant.pk, existing_lines_info
-                    )
-
-                    if line_id:
-                        line_data = lines_data_map[line_id]
-                        line_data.line_id = line_id
+                    line_data = lines_data_map[(variant.id, choices)]
+                    if matching_lines:
+                        line_data.line_id = str(matching_lines[0].id)
                     else:
-                        line_data = lines_data_map[str(variant.id)]
                         line_data.variant_id = str(variant.id)
 
                     line_data.variant = variant
                     line_data.quantity += quantity
                     line_data.price_override = custom_price
                     line_data.rules_info = variant_rule_data.rules_info
+                    line_data.bundle = bundle
             else:
                 invalid_ids.append(variant_id)
         if invalid_ids:
@@ -174,6 +184,11 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
                 f"Unable to calculate taxes - {str(e)}",
                 code=OrderErrorCode.TAX_ERROR.value,
             ) from e
+        except InsufficientStock as e:
+            raise ValidationError(
+                "Cannot add lines because of insufficient stock.",
+                code=OrderErrorCode.INSUFFICIENT_STOCK.value,
+            ) from e
         return added_lines
 
     @classmethod
@@ -191,8 +206,12 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
             variant_pks, order.channel_id, order.language_code
         )
 
+        bundles = resolve_bundles_from_input(
+            input, order.channel_id, ORDER_BUNDLE_ERROR_CODES
+        )
+
         lines_to_add = cls.validate_lines(
-            info, input, existing_lines_info, variants_rule_map
+            info, input, existing_lines_info, variants_rule_map, bundles
         )
         variants = [line.variant for line in lines_to_add]
         cls.validate_variants(order, variants)
@@ -241,22 +260,3 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
             order=SyncWebhookControlContext(order),
             order_lines=[SyncWebhookControlContext(node=line) for line in added_lines],
         )
-
-    @classmethod
-    def _find_line_id_for_variant_if_exist(
-        cls, variant_id: int, lines_info: list[OrderLineInfo]
-    ) -> None | str:
-        """Return line id by using provided variantId parameter."""
-        if not lines_info:
-            return None
-
-        line_info = list(
-            filter(
-                lambda x: (x.variant and x.variant.pk == int(variant_id)), lines_info
-            )
-        )
-
-        if not line_info or len(line_info) > 1:
-            return None
-
-        return str(line_info[0].line.id)

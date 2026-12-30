@@ -22,6 +22,7 @@ from ..shipping.utils import (
     convert_checkout_delivery_to_shipping_method_data,
 )
 from ..warehouse.models import Warehouse
+from .bundles import BundleInfo, fetch_bundles_for_lines
 from .delivery_context import (
     CollectionPointInfo,
     DeliveryMethodBase,
@@ -61,6 +62,26 @@ class CheckoutLineInfo(LineInfo):
     channel_listing: Optional["ProductVariantChannelListing"] = field(repr=False)
 
     tax_class: Optional["TaxClass"] = field(default=None, repr=False)
+    # Components chosen for the line, `None` when the variant isn't a bundle.
+    bundle: BundleInfo | None = field(default=None, repr=False)
+
+    def add_components_price(self, price: Money) -> Money:
+        """Return the price increased by the prices of the chosen components."""
+        if not self.bundle:
+            return price
+        return price + Money(self.bundle.components_price_amount, price.currency)
+
+    @property
+    def has_current_price(self) -> bool:
+        """Determine if the price can be calculated from the channel listings.
+
+        Otherwise, the last known price, denormalized on the line, is used.
+        """
+        return bool(
+            self.channel_listing
+            and self.channel_listing.price is not None
+            and (self.bundle is None or self.bundle.is_available)
+        )
 
     @cached_property
     def variant_discounted_price(self) -> Money:
@@ -78,8 +99,12 @@ class CheckoutLineInfo(LineInfo):
         if self.line.price_override is not None:
             return Money(self.line.price_override, self.line.currency)
 
-        if self.channel_listing and self.channel_listing.discounted_price is not None:
-            return self.channel_listing.discounted_price
+        if (
+            self.channel_listing
+            and self.channel_listing.discounted_price is not None
+            and (self.bundle is None or self.has_current_price)
+        ):
+            return self.add_components_price(self.channel_listing.discounted_price)
 
         catalogue_discounts = self.get_catalogue_discounts()
         total_price = self.undiscounted_unit_price * self.line.quantity
@@ -98,17 +123,23 @@ class CheckoutLineInfo(LineInfo):
         Return the undiscounted variant price when listing is present. If variant
         doesn't have listing, use denormalized price.
         """
-        if self.channel_listing and self.channel_listing.price is not None:
-            return self.variant.get_base_price(
+        if self.channel_listing and self.has_current_price:
+            price = self.variant.get_base_price(
                 self.channel_listing, self.line.price_override
             )
+            if self.line.price_override is None:
+                price = self.add_components_price(price)
+            return price
         return self.line.undiscounted_unit_price
 
     @cached_property
     def prior_unit_price_amount(self) -> Decimal | None:
         """Provide prior unit price."""
-        if self.channel_listing and self.channel_listing.price is not None:
-            return self.variant.get_prior_price_amount(self.channel_listing)
+        if self.has_current_price:
+            amount = self.variant.get_prior_price_amount(self.channel_listing)
+            if amount is not None and self.bundle:
+                amount += self.bundle.components_price_amount
+            return amount
         return self.line.prior_unit_price_amount
 
 
@@ -200,6 +231,9 @@ def fetch_checkout_lines(
     lines = checkout.lines.select_related(*select_related_fields).prefetch_related(
         *prefetch_related_fields
     )
+    bundles = fetch_bundles_for_lines(
+        lines, checkout.channel_id, database_connection_name
+    )
     lines_info = []
     unavailable_variant_pks = []
     product_channel_listing_mapping: dict[int, ProductChannelListing | None] = {}
@@ -222,8 +256,15 @@ def fetch_checkout_lines(
             else []
         )
 
-        if not skip_recalculation and not _is_variant_valid(
-            checkout, product, variant_channel_listing, product_channel_listing_mapping
+        bundle = bundles.get(line.pk)
+        if not skip_recalculation and not (
+            _is_variant_valid(
+                checkout,
+                product,
+                variant_channel_listing,
+                product_channel_listing_mapping,
+            )
+            and (bundle is None or bundle.is_available)
         ):
             unavailable_variant_pks.append(variant.pk)
             lines_info.append(
@@ -240,6 +281,7 @@ def fetch_checkout_lines(
                     channel=channel,
                     voucher=None,
                     voucher_code=None,
+                    bundle=bundle,
                 )
             )
             continue
@@ -258,6 +300,7 @@ def fetch_checkout_lines(
                 channel=channel,
                 voucher=None,
                 voucher_code=None,
+                bundle=bundle,
             )
         )
 

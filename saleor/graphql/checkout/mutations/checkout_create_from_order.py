@@ -9,6 +9,7 @@ from ....core.exceptions import InsufficientStock
 from ....core.utils.country import get_active_country
 from ....order import models as order_models
 from ....product import models as product_models
+from ....product.bundles import get_bundle_variant_ids
 from ....product.models import ProductVariant
 from ....warehouse.availability import check_stock_and_preorder_quantity_bulk
 from ....warehouse.reservations import get_reservation_length, is_reservation_enabled
@@ -140,6 +141,34 @@ class CheckoutCreateFromOrder(BaseMutation):
             )
 
     @classmethod
+    def handle_bundles(
+        cls,
+        order_lines: list[order_models.OrderLine],
+        variant_errors: list[dict[str, Any]],
+    ) -> list[order_models.OrderLine]:
+        """Exclude bundles, as the buyer needs to choose the components again."""
+        bundle_variant_ids = get_bundle_variant_ids(
+            [line.variant_id for line in order_lines if line.variant_id]
+        )
+        bundle_lines = [
+            line
+            for line in order_lines
+            if line.is_bundle or line.variant_id in bundle_variant_ids
+        ]
+        if not bundle_lines:
+            return order_lines
+        error_codes = CheckoutCreateFromOrderUnavailableVariantErrorCode
+        variant_errors.extend(
+            cls._create_variant_errors(
+                error_code=error_codes.BUNDLE_SELECTION_REQUIRED.value,
+                msg="Cannot add bundles without choosing their components.",
+                order_lines=bundle_lines,
+            )
+        )
+        bundle_line_pks = {line.pk for line in bundle_lines}
+        return [line for line in order_lines if line.pk not in bundle_line_pks]
+
+    @classmethod
     def handle_not_published_variants(
         cls,
         variant_ids_set: set[int],
@@ -242,6 +271,10 @@ class CheckoutCreateFromOrder(BaseMutation):
         )
 
         order_lines = [line for line in order_lines if line.variant_id]
+        order_lines = cls.handle_bundles(
+            order_lines=order_lines, variant_errors=variant_errors
+        )
+        variant_ids_set = {line.variant_id for line in order_lines if line.variant_id}
 
         variant_ids_set = cls.handle_not_available_variants_in_channel(
             variant_ids_set=variant_ids_set,
@@ -312,7 +345,7 @@ class CheckoutCreateFromOrder(BaseMutation):
                 CheckoutLineData(
                     variant_id=str(line.variant_id), quantity=line.quantity
                 )
-                for line in order_lines
+                for line in available_order_lines
             ],
         )
         valid_order_lines: list[order_models.OrderLine] = []

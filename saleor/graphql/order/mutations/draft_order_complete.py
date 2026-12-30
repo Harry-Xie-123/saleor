@@ -226,7 +226,11 @@ class DraftOrderComplete(BaseMutation):
                 if not line.variant:
                     # we only care about stock for variants that still exist
                     continue
-                if line.variant.track_inventory or line.variant.is_preorder_active():
+                if (
+                    line.is_bundle
+                    or line.variant.track_inventory
+                    or line.variant.is_preorder_active()
+                ):
                     line_data = OrderLineInfo(
                         line=line, quantity=line.quantity, variant=line.variant
                     )

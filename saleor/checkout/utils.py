@@ -63,13 +63,19 @@ from ..plugins.manager import PluginsManager
 from ..product import models as product_models
 from ..warehouse.reservations import reserve_stocks_and_preorders
 from . import AddressType, base_calculations, calculations
+from .bundles import fetch_bundles_for_lines
 from .delivery_context import is_shipping_required
 from .error_codes import CheckoutErrorCode
 from .lock_objects import (
     checkout_lines_qs_select_for_update,
     checkout_qs_select_for_update,
 )
-from .models import Checkout, CheckoutLine, CheckoutMetadata
+from .models import (
+    Checkout,
+    CheckoutLine,
+    CheckoutLineBundleSelection,
+    CheckoutMetadata,
+)
 
 if TYPE_CHECKING:
     from measurement.measures import Weight
@@ -224,7 +230,9 @@ def add_variants_to_checkout(
         lines_by_id = {str(line.pk): line for line in checkout_lines}
         variants_map = {str(variant.pk): variant for variant in variants}
 
-        _match_lines_data_to_locked_lines(checkout_lines_data, checkout_lines)
+        _match_lines_data_to_locked_lines(
+            checkout_lines_data, checkout_lines, channel.id
+        )
 
         new_variant_ids = set()
         non_existing_line_ids = set()
@@ -248,6 +256,7 @@ def add_variants_to_checkout(
         to_create: list[CheckoutLine] = []
         to_update: list[CheckoutLine] = []
         to_delete: list[CheckoutLine] = []
+        bundle_selections: list[CheckoutLineBundleSelection] = []
 
         for line_data in checkout_lines_data:
             line = lines_by_id.get(line_data.line_id) if line_data.line_id else None
@@ -257,7 +266,12 @@ def add_variants_to_checkout(
             else:
                 variant = variants_map[line_data.variant_id]
                 _append_line_to_create(
-                    to_create, checkout, variant, line_data, new_variant_listing_map
+                    to_create,
+                    bundle_selections,
+                    checkout,
+                    variant,
+                    line_data,
+                    new_variant_listing_map,
                 )
 
         if to_delete:
@@ -273,6 +287,7 @@ def add_variants_to_checkout(
             # This operation is safe to do without locking as we already locked checkout
             # on the beginning of this transaction.
             CheckoutLine.objects.bulk_create(to_create)
+            CheckoutLineBundleSelection.objects.bulk_create(bundle_selections)
 
         to_reserve = to_create + to_update
 
@@ -306,7 +321,7 @@ def _get_line_if_exist(line_data, lines_by_ids):
     return None
 
 
-def _match_lines_data_to_locked_lines(checkout_lines_data, checkout_lines):
+def _match_lines_data_to_locked_lines(checkout_lines_data, checkout_lines, channel_id):
     """Point input lines at the lines that exist now that the checkout is locked.
 
     The input lines are resolved against the checkout lines before the checkout
@@ -314,6 +329,11 @@ def _match_lines_data_to_locked_lines(checkout_lines_data, checkout_lines):
     same variant in the meantime. Without this step both requests would create
     their own line for the variant instead of merging into one.
     """
+    bundles = (
+        fetch_bundles_for_lines(checkout_lines, channel_id)
+        if any(line_data.bundle for line_data in checkout_lines_data)
+        else {}
+    )
     lines_by_variant_id: dict[str, list[CheckoutLine]] = defaultdict(list)
     for line in checkout_lines:
         lines_by_variant_id[str(line.variant_id)].append(line)
@@ -322,10 +342,27 @@ def _match_lines_data_to_locked_lines(checkout_lines_data, checkout_lines):
         if line_data.line_id or line_data.force_new_line or not line_data.variant_id:
             continue
         matching_lines = lines_by_variant_id[str(line_data.variant_id)]
+        if line_data.bundle:
+            # the lines with the same bundle, but different choices, are separate
+            matching_lines = [
+                line
+                for line in matching_lines
+                if line.pk in bundles
+                and bundles[line.pk].item_ids == line_data.bundle.item_ids
+            ]
         # When the variant is already in multiple lines a new line is created,
         # which mirrors the resolution done before the lock was taken.
         if len(matching_lines) == 1:
             line_data.line_id = str(matching_lines[0].pk)
+
+
+def _contains_line(lines: list[CheckoutLine], line: CheckoutLine) -> bool:
+    """Check if the line is on the list.
+
+    `CheckoutLine` instances are equal when the variant and quantity are the same,
+    which may be the case for the bundles that differ only in the chosen components.
+    """
+    return any(other_line.pk == line.pk for other_line in lines)
 
 
 def _append_line_to_update(to_update, to_delete, line_data, replace, line):
@@ -342,13 +379,13 @@ def _append_line_to_update(to_update, to_delete, line_data, replace, line):
                 line.quantity += quantity
             to_update.append(line)
     if line_data.custom_price_to_update:
-        if line not in to_delete:
+        if not _contains_line(to_delete, line):
             line.price_override = line_data.custom_price
             to_update.append(line)
     if line_data.custom_price_reason_to_update:
-        if line not in to_delete:
+        if not _contains_line(to_delete, line):
             line.price_override_reason = line_data.custom_price_reason
-            if line not in to_update:
+            if not _contains_line(to_update, line):
                 to_update.append(line)
 
 
@@ -361,6 +398,7 @@ def _append_line_to_delete(to_delete, line_data, line):
 
 def _append_line_to_create(
     to_create,
+    bundle_selections: list[CheckoutLineBundleSelection],
     checkout,
     variant,
     line_data,
@@ -372,6 +410,12 @@ def _append_line_to_create(
             variant_listing, line_data.custom_price
         ).amount
         variant_prior_price_amount = variant.get_prior_price_amount(variant_listing)
+        if line_data.bundle:
+            components_price_amount = line_data.bundle.components_price_amount
+            if line_data.custom_price is None:
+                variant_price_amount += components_price_amount
+            if variant_prior_price_amount is not None:
+                variant_prior_price_amount += components_price_amount
         checkout_line = CheckoutLine(
             checkout=checkout,
             variant=variant,
@@ -387,6 +431,13 @@ def _append_line_to_create(
                 {data.key: data.value for data in line_data.metadata_list}
             )
         to_create.append(checkout_line)
+        if line_data.bundle:
+            bundle_selections.extend(
+                CheckoutLineBundleSelection(
+                    line=checkout_line, option=component.option, item=component.item
+                )
+                for component in line_data.bundle.components
+            )
 
 
 def _check_new_checkout_address(checkout, address, address_type):
@@ -978,11 +1029,14 @@ def calculate_checkout_weight(lines: list["CheckoutLineInfo"]) -> "Weight":
 
 
 def get_checkout_line_weight(line_info: "CheckoutLineInfo"):
-    return (
+    weight = (
         line_info.variant.weight
         or line_info.product.weight
         or line_info.product_type.weight
     )
+    if line_info.bundle:
+        weight = weight + line_info.bundle.components_weight
+    return weight
 
 
 def log_address_if_validation_skipped_for_checkout(

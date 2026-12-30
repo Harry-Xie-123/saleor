@@ -11,7 +11,7 @@ from ....permission.enums import OrderPermissions
 from ...app.dataloaders import get_app_promise
 from ...core import ResolveInfo
 from ...core.context import SyncWebhookControlContext
-from ...core.descriptions import ADDED_IN_323
+from ...core.descriptions import ADDED_IN_323, ADDED_IN_324
 from ...core.doc_category import DOC_CATEGORY_ORDERS
 from ...core.scalars import PositiveDecimal
 from ...core.types import BaseInputObjectType, NonNullList, OrderError
@@ -57,12 +57,23 @@ class OrderReturnFulfillmentLineInput(BaseInputObjectType):
         name="fulfillmentLineId",
         required=True,
     )
+    bundle_component_id = graphene.ID(
+        required=False,
+        description=(
+            "The ID of the component of the ordered bundle. Provide it to return only "
+            "this component of the bundles from the line. In that case `quantity` is "
+            "the number of the component items." + ADDED_IN_324
+        ),
+    )
     quantity = graphene.Int(
         description="The number of items to be returned.",
         required=True,
     )
     replace = graphene.Boolean(
-        description="Determines, if the line should be added to replace order.",
+        description=(
+            "Determines, if the line should be added to replace order. Bundles can be "
+            "replaced only as a whole."
+        ),
         default_value=False,
     )
     reason = graphene.String(

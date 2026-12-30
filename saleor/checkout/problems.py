@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from ..graphql.core.context import ChannelContext
 from ..product.models import ProductChannelListing, ProductVariant
 from ..warehouse.models import Stock
+from .bundles import get_line_demand
 from .fetch import CheckoutInfo, CheckoutLineInfo
 from .models import Checkout, CheckoutDelivery, CheckoutLine
 
@@ -61,29 +62,38 @@ def get_insufficient_stock_lines(
         Iterable[Stock],
     ],
     country_code: str,
-) -> list[tuple["CheckoutLineInfo", int]]:
-    """Return checkout lines with insufficient stock."""
+) -> list[tuple["CheckoutLineInfo", ProductVariant, int]]:
+    """Return checkout lines along with their variants with insufficient stock.
+
+    For the bundles, the components with insufficient stock are returned.
+    """
     variant_to_quantity_map: dict[int, int] = defaultdict(int)
-    variant_to_available_quantity_map: dict[int, int] = defaultdict(int)
-    for line_info in lines:
-        variant_to_quantity_map[line_info.variant.id] += line_info.line.quantity
-        variant_stocks = variant_stock_map.get(
-            (line_info.variant.id, line_info.channel.slug, country_code), []
+    variant_to_available_quantity_map: dict[int, int] = {}
+    lines_demand = [
+        (line_info, variant, quantity)
+        for line_info in lines
+        for _, variant, quantity in get_line_demand(
+            line_info.line, line_info.variant, line_info.bundle
         )
-        variant_to_available_quantity_map[line_info.variant.id] = sum(
+    ]
+    for line_info, variant, quantity in lines_demand:
+        variant_to_quantity_map[variant.id] += quantity
+        variant_stocks = variant_stock_map.get(
+            (variant.id, line_info.channel.slug, country_code), []
+        )
+        variant_to_available_quantity_map[variant.id] = sum(
             [
                 stock.available_quantity  # type: ignore[attr-defined]
                 for stock in variant_stocks
             ]
         )
     insufficient_stocks = []
-    for line_info in lines:
-        if not line_info.variant.track_inventory:
+    for line_info, variant, _ in lines_demand:
+        if not variant.track_inventory:
             continue
-        quantity = variant_to_quantity_map[line_info.variant.id]
-        available_quantity = variant_to_available_quantity_map[line_info.variant.id]
-        if available_quantity < quantity:
-            insufficient_stocks.append((line_info, available_quantity))
+        available_quantity = variant_to_available_quantity_map[variant.id]
+        if available_quantity < variant_to_quantity_map[variant.id]:
+            insufficient_stocks.append((line_info, variant, available_quantity))
     return insufficient_stocks
 
 
@@ -115,6 +125,9 @@ def line_is_not_available(
         return True
 
     if not line.channel_listing.is_sellable:
+        return True
+
+    if line.bundle and not line.bundle.is_available:
         return True
 
     return False
@@ -172,19 +185,20 @@ def get_checkout_lines_problems(
             problems[str(line.line.pk)].append(
                 CheckoutLineProblemVariantNotAvailable(line=line.line)
             )
-    lines = [line for line in lines if line not in not_available_lines]
+    not_available_line_pks = {line.line.pk for line in not_available_lines}
+    lines = [line for line in lines if line.line.pk not in not_available_line_pks]
 
     insufficient_stock = get_insufficient_stock_lines(
         lines, variant_stock_map, checkout_info.checkout.country.code
     )
     if insufficient_stock:
-        for line_info, available_quantity in insufficient_stock:
+        for line_info, variant, available_quantity in insufficient_stock:
             problems[str(line_info.line.pk)].append(
                 CheckoutLineProblemInsufficientStock(
                     available_quantity=max(available_quantity, 0),
                     line=line_info.line,
                     variant=ChannelContext(
-                        node=line_info.variant, channel_slug=line_info.channel.slug
+                        node=variant, channel_slug=line_info.channel.slug
                     ),
                 )
             )

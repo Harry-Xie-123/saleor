@@ -527,8 +527,45 @@ class CheckoutLine(ModelWithMetadata):
         self.variant, self.quantity = data
 
     def is_shipping_required(self) -> bool:
-        """Return `True` if the related product variant requires shipping."""
-        return self.variant.is_shipping_required()
+        """Return `True` if the variant or any chosen bundle component is shippable."""
+        return (
+            self.variant.is_shipping_required()
+            or self.bundle_selections.filter(
+                item__variant__product__product_type__is_shipping_required=True
+            ).exists()
+        )
+
+
+class CheckoutLineBundleSelection(models.Model):
+    """The component picked by the buyer for a single option of a bundle.
+
+    `option` and `item` are cleared when staff removes them from the bundle. The
+    selection is kept, so the line can be recognized as no longer purchasable.
+    """
+
+    line = models.ForeignKey(
+        CheckoutLine, related_name="bundle_selections", on_delete=models.CASCADE
+    )
+    option = models.ForeignKey(
+        "product.ProductVariantBundleOption",
+        related_name="+",
+        on_delete=models.SET_NULL,
+        null=True,
+    )
+    item = models.ForeignKey(
+        "product.ProductVariantBundleItem",
+        related_name="+",
+        on_delete=models.SET_NULL,
+        null=True,
+    )
+
+    class Meta:
+        ordering = ("pk",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=["line", "option"], name="unique_line_bundle_option"
+            )
+        ]
 
 
 # Checkout metadata is moved to separate model so it can be used when checkout model is

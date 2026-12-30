@@ -1,6 +1,7 @@
 import graphene
 from django.forms import ValidationError
 
+from ....checkout.bundles import get_bundles_demand_after_change
 from ....checkout.error_codes import CheckoutErrorCode
 from ....checkout.fetch import CheckoutLineInfo
 from ....core.exceptions import NonExistingCheckoutLines
@@ -9,17 +10,19 @@ from ....webhook.event_types import WebhookEventAsyncType
 from ...app.dataloaders import get_app_promise
 from ...checkout.types import CheckoutLine
 from ...core import ResolveInfo
-from ...core.descriptions import DEPRECATED_IN_3X_INPUT
+from ...core.descriptions import ADDED_IN_324, DEPRECATED_IN_3X_INPUT
 from ...core.doc_category import DOC_CATEGORY_CHECKOUT
 from ...core.scalars import UUID, PositiveDecimal
 from ...core.types import BaseInputObjectType, CheckoutError, NonNullList
 from ...core.utils import WebhookEventInfo
 from ...core.validators import validate_one_of_args_is_in_mutation
 from ...meta.inputs import MetadataInput, MetadataInputDescription
+from ...product.bundle_selections import BundleSelectionInput
 from ...product.types import ProductVariant
 from ...site.dataloaders import get_site_promise
 from ...utils import ERROR_COULD_NO_RESOLVE_GLOBAL_ID
 from ..types import Checkout
+from .bundles import validate_existing_bundle
 from .checkout_lines_add import CheckoutLinesAdd
 from .utils import (
     PRICE_OVERRIDE_REASON_INPUT_DESCRIPTION,
@@ -59,6 +62,15 @@ class CheckoutLineUpdateInput(BaseInputObjectType):
     line_id = graphene.ID(
         description="ID of the line.",
         required=False,
+    )
+    bundle_selections = NonNullList(
+        BundleSelectionInput,
+        required=False,
+        description=(
+            "Items chosen for the options of a bundle. Together with `variantId` they "
+            "point to the line to update. Can't be used with `lineId`."
+        )
+        + ADDED_IN_324,
     )
 
     metadata = NonNullList(
@@ -124,6 +136,9 @@ class CheckoutLinesUpdate(CheckoutLinesAdd):
         delivery_method_info,
         lines=None,
     ):
+        bundles_demand = get_bundles_demand_after_change(
+            lines or [], checkout_lines_data, variants, replace=True
+        )
         variants, quantities = get_variants_and_total_quantities(
             variants, checkout_lines_data, quantity_to_update_check=True
         )
@@ -139,6 +154,7 @@ class CheckoutLinesUpdate(CheckoutLinesAdd):
             existing_lines=lines,
             replace=True,
             check_reservations=is_reservation_enabled(site.settings),
+            bundles_demand=bundles_demand,
             calculate_stocks_with_shipping_zones=site.settings.use_legacy_shipping_zone_stock_availability,
         )
 
@@ -169,6 +185,7 @@ class CheckoutLinesUpdate(CheckoutLinesAdd):
                 )
 
         cls._validate_gift_line(checkout_lines_data, lines_info)
+        cls._validate_existing_bundles(checkout_lines_data, lines_info)
         return super().clean_input(
             info,
             checkout,
@@ -272,8 +289,19 @@ class CheckoutLinesUpdate(CheckoutLinesAdd):
         return cls.get_nodes_or_error(variant_ids, "variant_id", ProductVariant)
 
     @classmethod
-    def _get_grouped_lines_data(cls, lines, existing_lines_info):
-        return group_lines_input_data_on_update(lines, existing_lines_info)
+    def _get_grouped_lines_data(cls, lines, existing_lines_info, bundles):
+        return group_lines_input_data_on_update(lines, existing_lines_info, bundles)
+
+    @classmethod
+    def _validate_existing_bundles(
+        cls, lines_input: list[CheckoutLineData], lines_info: list[CheckoutLineInfo]
+    ):
+        """Allow only removing the bundles that can no longer be purchased."""
+        lines_info_map = {str(line_info.line.pk): line_info for line_info in lines_info}
+        for line_data in lines_input:
+            line_info = lines_info_map.get(line_data.line_id or "")
+            if line_info and line_data.quantity_to_update and line_data.quantity > 0:
+                validate_existing_bundle(line_info)
 
     @classmethod
     def _validate_gift_line(

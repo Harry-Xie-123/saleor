@@ -1,3 +1,5 @@
+from collections import defaultdict
+from math import ceil
 from uuid import UUID
 
 import graphene
@@ -6,13 +8,17 @@ from django.core.exceptions import ValidationError
 from ....giftcard.utils import order_has_gift_card_lines
 from ....order import FulfillmentLineData
 from ....order import models as order_models
+from ....order.bundles import (
+    get_components_by_line,
+    get_unfulfilled_bundles_quantity,
+)
 from ....order.error_codes import OrderErrorCode
 from ....order.fetch import OrderLineInfo
 from ....page.models import Page, PageType
 from ....site.models import SiteSettings
 from ...core.mutations import BaseMutation
 from ...payment.utils import validate_reason_reference_context
-from ..types import FulfillmentLine, OrderLine
+from ..types import FulfillmentLine, OrderLine, OrderLineBundleComponent
 from .order_grant_refund_utils import resolve_reason_reference_page
 
 
@@ -126,20 +132,40 @@ class FulfillmentRefundAndReturnProductBase(BaseMutation):
         site_settings: SiteSettings | None = None,
         reason_reference_type: PageType | None = None,
     ):
+        # The line of a bundle may be repeated, to return its components separately.
+        lines_ids = [line["fulfillment_line_id"] for line in fulfillment_lines_data]
+        unique_ids = list(dict.fromkeys(lines_ids))
         fulfillment_lines = cls.get_nodes_or_error(
-            [line["fulfillment_line_id"] for line in fulfillment_lines_data],
+            unique_ids,
             field="fulfillment_lines",
             only_type=FulfillmentLine,
             qs=order_models.FulfillmentLine.objects.prefetch_related(
-                "fulfillment", "order_line"
+                "fulfillment",
+                "order_line",
+                "stock",
+                "bundle_component",
             ),
         )
-        fulfillment_lines = list(fulfillment_lines)
+        lines_map = dict(zip(unique_ids, fulfillment_lines, strict=False))
+        quantities: dict[int, int] = defaultdict(int)
+        unpacked_quantities: dict[int, int] = defaultdict(int)
+        components_quantities: dict[int, int] = defaultdict(int)
         cleaned_fulfillment_lines = []
-        for line, line_data in zip(
-            fulfillment_lines, fulfillment_lines_data, strict=False
-        ):
+        for line_id, line_data in zip(lines_ids, fulfillment_lines_data, strict=True):
+            line = lines_map[line_id]
+            component = cls._get_bundle_component(
+                line, line_data.get("bundle_component_id")
+            )
             quantity = line_data["quantity"]
+            # calculate how many items of the line are needed in total
+            if component and not line.bundle_component_id:
+                components_quantities[component.pk] += quantity
+                unpacked_quantities[line.pk] = max(
+                    unpacked_quantities[line.pk],
+                    ceil(components_quantities[component.pk] / component.quantity),
+                )
+            else:
+                quantities[line.pk] += quantity
             if line.order_line.is_gift_card:
                 cls._raise_error_for_line(
                     "Cannot refund or return gift card line.",
@@ -148,7 +174,7 @@ class FulfillmentRefundAndReturnProductBase(BaseMutation):
                     "fulfillment_line_id",
                     OrderErrorCode.GIFT_CARD_LINE.value,
                 )
-            if line.quantity < quantity:
+            if line.quantity < quantities[line.pk] + unpacked_quantities[line.pk]:
                 cls._raise_error_for_line(
                     "Provided quantity is bigger than quantity from fulfillment line",
                     "FulfillmentLine",
@@ -166,6 +192,14 @@ class FulfillmentRefundAndReturnProductBase(BaseMutation):
                     code=OrderErrorCode.INVALID.value,
                 )
             replace = line_data.get("replace", False)
+            if replace and component:
+                cls._raise_error_for_line(
+                    "Only whole bundles can be replaced.",
+                    "FulfillmentLine",
+                    line.pk,
+                    "fulfillment_line_id",
+                    code=OrderErrorCode.INVALID.value,
+                )
             if replace and not line.order_line.variant_id:
                 cls._raise_error_for_line(
                     "Unable to replace line as the assigned product doesn't exist.",
@@ -185,9 +219,33 @@ class FulfillmentRefundAndReturnProductBase(BaseMutation):
                     replace=replace,
                     reason=line_data.get("reason"),
                     reason_reference=reason_reference_instance,
+                    bundle_component=(None if line.bundle_component_id else component),
                 )
             )
         cleaned_input["fulfillment_lines"] = cleaned_fulfillment_lines
+
+    @classmethod
+    def _get_bundle_component(
+        cls, line: order_models.FulfillmentLine, component_id: str | None
+    ) -> order_models.OrderLineBundleComponent | None:
+        """Return the component to process, `None` for the whole product."""
+        if not component_id:
+            return line.bundle_component
+        component_pk = cls.get_global_id_or_error(
+            component_id,
+            only_type=OrderLineBundleComponent,
+            field="bundle_component_id",
+        )
+        component = line.order_line.bundle_components.filter(pk=component_pk).first()
+        if not component or line.bundle_component_id not in (None, component.pk):
+            cls._raise_error_for_line(
+                "The component doesn't belong to the fulfillment line.",
+                "FulfillmentLine",
+                line.pk,
+                "bundle_component_id",
+                code=OrderErrorCode.NOT_FOUND.value,
+            )
+        return component
 
     @classmethod
     def clean_lines(
@@ -206,6 +264,7 @@ class FulfillmentRefundAndReturnProductBase(BaseMutation):
             ),
         )
         order_lines = list(order_lines)
+        components = get_components_by_line(order_lines)
         cleaned_order_lines = []
         order_lines_reason_data: dict[UUID, tuple[str | None, Page | None]] = {}
         for line, line_data in zip(order_lines, lines_data, strict=False):
@@ -225,7 +284,11 @@ class FulfillmentRefundAndReturnProductBase(BaseMutation):
                     line.pk,
                     "order_line_id",
                 )
-            quantity_ready_to_move = line.quantity_unfulfilled
+            quantity_ready_to_move = (
+                get_unfulfilled_bundles_quantity(line, components.get(line.pk, []))
+                if line.is_bundle
+                else line.quantity_unfulfilled
+            )
             if quantity_ready_to_move < quantity:
                 cls._raise_error_for_line(
                     "Provided quantity is bigger than unfulfilled quantity.",

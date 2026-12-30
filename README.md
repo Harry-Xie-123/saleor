@@ -1,3 +1,15 @@
+# Saleor with configurable product bundles
+
+This fork lets buyers configure a product themselves, such as a print with a choice of size and frame. The choice changes the price, and stock is tracked for each item.
+
+- **[What it does, with examples](BUNDLES.md)**
+- **[All code changes](https://github.com/Harry-Xie-123/saleor/compare/30e96205b5ec2045a8f298aea62f831a296eecfe...main)**
+- **[Tests](saleor/tests/bundles)**
+
+The original Saleor README follows.
+
+---
+
 <div align="center" width="100px">
 
  <picture>

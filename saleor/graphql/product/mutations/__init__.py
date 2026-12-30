@@ -18,6 +18,9 @@ from .product import (
 )
 from .product_type import ProductTypeCreate, ProductTypeDelete, ProductTypeUpdate
 from .product_variant import (
+    ProductVariantBundleOptionCreate,
+    ProductVariantBundleOptionDelete,
+    ProductVariantBundleOptionUpdate,
     ProductVariantCreate,
     ProductVariantDelete,
     ProductVariantReorder,
@@ -47,6 +50,9 @@ __all__ = [
     "ProductMediaReorder",
     "ProductMediaUpdate",
     "ProductUpdate",
+    "ProductVariantBundleOptionCreate",
+    "ProductVariantBundleOptionDelete",
+    "ProductVariantBundleOptionUpdate",
     "ProductVariantCreate",
     "ProductVariantDelete",
     "ProductVariantReorder",

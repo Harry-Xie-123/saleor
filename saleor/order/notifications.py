@@ -370,6 +370,15 @@ def get_default_fulfillment_line_payload(
         "id": to_global_id_or_none(line),
         "order_line": get_order_line_payload(line.order_line, attribute_data),
         "quantity": line.quantity,
+        "bundle_component": (
+            {
+                "product_name": line.bundle_component.product_name,
+                "variant_name": line.bundle_component.variant_name,
+                "product_sku": line.bundle_component.product_sku,
+            }
+            if line.bundle_component
+            else None
+        ),
     }
 
 

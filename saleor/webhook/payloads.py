@@ -24,6 +24,7 @@ from ..core.utils.anonymization import (
 )
 from ..core.utils.json_serializer import CustomJsonEncoder
 from ..order import FulfillmentStatus, OrderStatus
+from ..order.bundles import get_component_price
 from ..order.models import Fulfillment, FulfillmentLine, Order, OrderLine
 from ..order.utils import get_order_country
 from ..page.models import Page
@@ -864,69 +865,88 @@ def generate_product_variant_stocks_payload(product_variant: "ProductVariant"):
     return product_variant.stocks.aggregate(Sum("quantity"))["quantity__sum"] or 0
 
 
+def _get_fulfilled_item(line: FulfillmentLine):
+    """Return the component when it was fulfilled separately from its bundle."""
+    return line.bundle_component or line.order_line
+
+
+def _get_fulfilled_item_price(line: FulfillmentLine, order_line_price: Decimal):
+    if line.bundle_component:
+        return get_component_price(
+            line.order_line, line.bundle_component, order_line_price
+        )
+    return quantize_price(order_line_price, line.order_line.currency)
+
+
 @allow_writer()
 @traced_payload_generator
 def generate_fulfillment_lines_payload(fulfillment: Fulfillment):
     serializer = PayloadSerializer()
     lines = FulfillmentLine.objects.prefetch_related(
-        "order_line__variant__product__product_type", "stock"
+        "order_line__variant__product__product_type",
+        "bundle_component__variant__product__product_type",
+        "stock",
     ).filter(fulfillment=fulfillment)
     line_fields = ("quantity",)
     return serializer.serialize(
         lines,
         fields=line_fields,
         extra_dict_data={
-            "product_name": lambda fl: fl.order_line.product_name,
-            "variant_name": lambda fl: fl.order_line.variant_name,
-            "product_sku": lambda fl: fl.order_line.product_sku,
-            "product_variant_id": lambda fl: fl.order_line.product_variant_id,
+            "product_name": lambda fl: _get_fulfilled_item(fl).product_name,
+            "variant_name": lambda fl: _get_fulfilled_item(fl).variant_name,
+            "product_sku": lambda fl: _get_fulfilled_item(fl).product_sku,
+            "product_variant_id": lambda fl: (
+                graphene.Node.to_global_id(
+                    "ProductVariant", fl.bundle_component.variant_id
+                )
+                if fl.bundle_component and fl.bundle_component.variant_id
+                else fl.order_line.product_variant_id
+                if not fl.bundle_component
+                else None
+            ),
             "weight": (
                 lambda fl: (
-                    fl.order_line.variant.get_weight().g
-                    if fl.order_line.variant
+                    _get_fulfilled_item(fl).variant.get_weight().g
+                    if _get_fulfilled_item(fl).variant
                     else None
                 )
             ),
             "weight_unit": "gram",
             "product_type": (
                 lambda fl: (
-                    fl.order_line.variant.product.product_type.name
-                    if fl.order_line.variant
+                    _get_fulfilled_item(fl).variant.product.product_type.name
+                    if _get_fulfilled_item(fl).variant
                     else None
                 )
             ),
-            "unit_price_net": lambda fl: quantize_price(
-                fl.order_line.unit_price_net_amount, fl.order_line.currency
+            "unit_price_net": lambda fl: _get_fulfilled_item_price(
+                fl, fl.order_line.unit_price_net_amount
             ),
-            "unit_price_gross": lambda fl: quantize_price(
-                fl.order_line.unit_price_gross_amount, fl.order_line.currency
+            "unit_price_gross": lambda fl: _get_fulfilled_item_price(
+                fl, fl.order_line.unit_price_gross_amount
             ),
             "undiscounted_unit_price_net": (
-                lambda fl: quantize_price(
-                    fl.order_line.undiscounted_unit_price.net.amount,
-                    fl.order_line.currency,
+                lambda fl: _get_fulfilled_item_price(
+                    fl, fl.order_line.undiscounted_unit_price.net.amount
                 )
             ),
             "undiscounted_unit_price_gross": (
-                lambda fl: quantize_price(
-                    fl.order_line.undiscounted_unit_price.gross.amount,
-                    fl.order_line.currency,
+                lambda fl: _get_fulfilled_item_price(
+                    fl, fl.order_line.undiscounted_unit_price.gross.amount
                 )
             ),
             "total_price_net_amount": (
                 lambda fl: (
-                    quantize_price(
-                        fl.order_line.undiscounted_unit_price.net.amount,
-                        fl.order_line.currency,
+                    _get_fulfilled_item_price(
+                        fl, fl.order_line.undiscounted_unit_price.net.amount
                     )
                     * fl.quantity
                 )
             ),
             "total_price_gross_amount": (
                 lambda fl: (
-                    quantize_price(
-                        fl.order_line.undiscounted_unit_price.gross.amount,
-                        fl.order_line.currency,
+                    _get_fulfilled_item_price(
+                        fl, fl.order_line.undiscounted_unit_price.gross.amount
                     )
                     * fl.quantity
                 )

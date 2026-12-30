@@ -46,6 +46,7 @@ from ..core.connection import CountableConnection
 from ..core.context import ChannelContext
 from ..core.descriptions import (
     ADDED_IN_323,
+    ADDED_IN_324,
     DEPRECATED_LEGACY_PAYMENTS,
     PREVIEW_FEATURE,
 )
@@ -54,7 +55,8 @@ from ..core.enums import LanguageCodeEnum
 from ..core.fields import BaseField, PermissionsField
 from ..core.scalars import UUID, DateTime, PositiveDecimal
 from ..core.tracing import traced_resolver
-from ..core.types import Money, NonNullList, TaxedMoney
+from ..core.types import BaseObjectType, Money, NonNullList, TaxedMoney
+from ..core.types.context import ChannelContextTypeForObjectType
 from ..core.types.sync_webhook_control import (
     SyncWebhookControlContextModelObjectType,
     SyncWebhookControlContextObjectType,
@@ -94,6 +96,7 @@ from .dataloaders import (
     CheckoutMetadataByCheckoutIdLoader,
     TransactionItemsByCheckoutIDLoader,
 )
+from .dataloaders.bundles import BundleSelectionsByCheckoutLineIdLoader
 from .dataloaders.calculations import (
     CheckoutPriceCalculationByCheckoutIdAndWebhookSyncAndForceStatusUpdateLoader,
 )
@@ -271,6 +274,46 @@ class CheckoutProblem(graphene.Union):
         return super().resolve_type(instance.node, info)
 
 
+class CheckoutLineBundleSelection(BaseObjectType):
+    option = graphene.Field(
+        "saleor.graphql.product.types.bundles.ProductVariantBundleOption",
+        description=(
+            "The bundle option. The field value is `null` when the option has been "
+            "deleted."
+        ),
+    )
+    item = graphene.Field(
+        "saleor.graphql.product.types.bundles.ProductVariantBundleItem",
+        description=(
+            "The item chosen for the option. The field value is `null` when the item "
+            "has been removed from the option."
+        ),
+    )
+
+    class Meta:
+        default_resolver = ChannelContextTypeForObjectType.resolver_with_context
+        description = (
+            "Represents the item chosen for a single option of a bundle." + ADDED_IN_324
+        )
+        doc_category = DOC_CATEGORY_CHECKOUT
+
+    @staticmethod
+    def resolve_option(
+        root: ChannelContext[models.CheckoutLineBundleSelection], _info: ResolveInfo
+    ):
+        if not root.node.option:
+            return None
+        return ChannelContext(node=root.node.option, channel_slug=root.channel_slug)
+
+    @staticmethod
+    def resolve_item(
+        root: ChannelContext[models.CheckoutLineBundleSelection], _info: ResolveInfo
+    ):
+        if not root.node.item:
+            return None
+        return ChannelContext(node=root.node.item, channel_slug=root.channel_slug)
+
+
 class CheckoutLine(SyncWebhookControlContextModelObjectType[models.CheckoutLine]):
     id = graphene.GlobalID(required=True, description="The ID of the checkout line.")
     variant = graphene.Field(
@@ -331,6 +374,14 @@ class CheckoutLine(SyncWebhookControlContextModelObjectType[models.CheckoutLine]
     )
     is_gift = graphene.Boolean(
         description="Determine if the line is a gift." + PREVIEW_FEATURE,
+    )
+    bundle_selections = NonNullList(
+        CheckoutLineBundleSelection,
+        required=True,
+        description=(
+            "Items chosen for the options of the bundle. Empty when the variant is not "
+            "a bundle." + ADDED_IN_324
+        ),
     )
     price_override_reason = PermissionsField(
         graphene.String,
@@ -482,14 +533,44 @@ class CheckoutLine(SyncWebhookControlContextModelObjectType[models.CheckoutLine]
     def resolve_requires_shipping(
         root: SyncWebhookControlContext[models.CheckoutLine], info: ResolveInfo
     ):
-        def is_shipping_required(product_type):
-            return product_type.is_shipping_required
+        def with_selections(selections):
+            variant_ids = {root.node.variant_id} | {
+                selection.item.variant_id for selection in selections if selection.item
+            }
+            return (
+                ProductTypeByVariantIdLoader(info.context)
+                .load_many(list(variant_ids))
+                .then(
+                    lambda product_types: any(
+                        product_type.is_shipping_required
+                        for product_type in product_types
+                    )
+                )
+            )
 
         return (
-            ProductTypeByVariantIdLoader(info.context)
-            .load(root.node.variant_id)
-            .then(is_shipping_required)
+            BundleSelectionsByCheckoutLineIdLoader(info.context)
+            .load(root.node.pk)
+            .then(with_selections)
         )
+
+    @staticmethod
+    def resolve_bundle_selections(
+        root: SyncWebhookControlContext[models.CheckoutLine], info: ResolveInfo
+    ):
+        def with_selections_and_channel(data):
+            selections, channel = data
+            return [
+                ChannelContext(node=selection, channel_slug=channel.slug)
+                for selection in selections
+            ]
+
+        return Promise.all(
+            [
+                BundleSelectionsByCheckoutLineIdLoader(info.context).load(root.node.pk),
+                ChannelByCheckoutIDLoader(info.context).load(root.node.checkout_id),
+            ]
+        ).then(with_selections_and_channel)
 
     @staticmethod
     @traced_resolver
@@ -1179,6 +1260,8 @@ class Checkout(SyncWebhookControlContextModelObjectType[models.Checkout]):
         root: SyncWebhookControlContext[models.Checkout], info: ResolveInfo
     ):
         def is_shipping_required(lines):
+            if any(line.bundle and line.bundle.is_shipping_required for line in lines):
+                return True
             product_ids = [line_info.product.id for line_info in lines]
 
             def with_product_types(product_types):

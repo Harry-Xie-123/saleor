@@ -6,6 +6,7 @@ from django.core.exceptions import ValidationError
 
 from ....checkout import AddressType, models
 from ....checkout.actions import call_checkout_event
+from ....checkout.bundles import get_bundles_demand_after_change
 from ....checkout.error_codes import CheckoutErrorCode
 from ....checkout.utils import add_variants_to_checkout, create_checkout_metadata
 from ....core.exceptions import PermissionDenied
@@ -22,6 +23,7 @@ from ...app.dataloaders import get_app_promise
 from ...channel.utils import clean_channel
 from ...core import ResolveInfo
 from ...core.context import SyncWebhookControlContext
+from ...core.descriptions import ADDED_IN_324
 from ...core.doc_category import DOC_CATEGORY_CHECKOUT
 from ...core.enums import LanguageCodeEnum
 from ...core.mutations import DeprecatedModelMutation
@@ -30,9 +32,14 @@ from ...core.types import BaseInputObjectType, CheckoutError, NonNullList
 from ...core.utils import WebhookEventInfo
 from ...core.validators import validate_variants_available_in_channel
 from ...plugins.dataloaders import get_plugin_manager_promise
+from ...product.bundle_selections import (
+    BundleSelectionInput,
+    resolve_bundles_from_input,
+)
 from ...product.types import ProductVariant
 from ...site.dataloaders import get_site_promise
 from ..types import Checkout
+from .bundles import CHECKOUT_BUNDLE_ERROR_CODES
 from .utils import (
     PRICE_OVERRIDE_REASON_INPUT_DESCRIPTION,
     apply_gift_reward_if_applicable_on_checkout_creation,
@@ -128,6 +135,15 @@ class CheckoutLineInput(BaseInputObjectType):
         description="Fields required to update the object's metadata. "
         f"{MetadataInputDescription.PUBLIC_METADATA_INPUT}",
         required=False,
+    )
+    bundle_selections = NonNullList(
+        BundleSelectionInput,
+        required=False,
+        description=(
+            "Items chosen for the options of a bundle. Each required option needs "
+            "a choice."
+        )
+        + ADDED_IN_324,
     )
 
     class Meta:
@@ -267,7 +283,12 @@ class CheckoutCreate(DeprecatedModelMutation, I18nMixin):
             ),
         )
 
-        checkout_lines_data = group_lines_input_on_add(lines)
+        checkout_lines_data = group_lines_input_on_add(
+            lines,
+            bundles=resolve_bundles_from_input(
+                lines, channel.id, CHECKOUT_BUNDLE_ERROR_CODES
+            ),
+        )
         validate_price_override_reason(checkout_lines_data)
 
         variant_db_ids = {variant.id for variant in variants}
@@ -293,6 +314,9 @@ class CheckoutCreate(DeprecatedModelMutation, I18nMixin):
             channel.slug,
             site.settings.limit_quantity_per_checkout,
             check_reservations=is_reservation_enabled(site.settings),
+            bundles_demand=get_bundles_demand_after_change(
+                [], checkout_lines_data, variants, replace=False
+            ),
             calculate_stocks_with_shipping_zones=use_legacy_shipping_zone_stock_availability,
         )
         return variants, checkout_lines_data

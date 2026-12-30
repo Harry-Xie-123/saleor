@@ -594,6 +594,9 @@ class OrderLine(ModelWithMetadata):
         validators=[MinValueValidator(0)], default=0
     )
     is_gift = models.BooleanField(default=False)
+    # Set when the line was ordered as a bundle. Stocks of such a line are managed by
+    # its components, even if the variant is no longer a bundle.
+    is_bundle = models.BooleanField(default=False, db_default=False)
 
     currency = models.CharField(
         max_length=settings.DEFAULT_CURRENCY_CODE_LENGTH,
@@ -767,6 +770,54 @@ class OrderLine(ModelWithMetadata):
         return self.quantity - self.quantity_fulfilled
 
 
+class OrderLineBundleComponent(models.Model):
+    """The component chosen for a bundle, stored as it was when the order was placed."""
+
+    order_line = models.ForeignKey(
+        OrderLine, related_name="bundle_components", on_delete=models.CASCADE
+    )
+    variant = models.ForeignKey(
+        "product.ProductVariant",
+        related_name="+",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    # The chosen item, used only to recognize lines with the same choices.
+    item = models.ForeignKey(
+        "product.ProductVariantBundleItem",
+        related_name="+",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    option_name = models.CharField(max_length=255)
+    product_name = models.CharField(max_length=386)
+    variant_name = models.CharField(max_length=255, default="", blank=True)
+    product_sku = models.CharField(max_length=255, null=True, blank=True)
+    # quantity of the component in a single bundle
+    quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    # quantity of the component in all fulfillments of the line, including the
+    # fulfillments with whole bundles
+    quantity_fulfilled = models.PositiveIntegerField(default=0, db_default=0)
+    currency = models.CharField(max_length=settings.DEFAULT_CURRENCY_CODE_LENGTH)
+    unit_price_amount = models.DecimalField(
+        max_digits=settings.DEFAULT_MAX_DIGITS,
+        decimal_places=settings.DEFAULT_DECIMAL_PLACES,
+    )
+    unit_price = MoneyField(amount_field="unit_price_amount", currency_field="currency")
+
+    class Meta:
+        ordering = ("pk",)
+
+    def __str__(self):
+        return (
+            f"{self.product_name} ({self.variant_name})"
+            if self.variant_name
+            else self.product_name
+        )
+
+
 class Fulfillment(ModelWithMetadata):
     fulfillment_order = models.PositiveIntegerField(editable=False)
     order = models.ForeignKey(
@@ -856,6 +907,16 @@ class FulfillmentLine(models.Model):
     fulfillment = models.ForeignKey(
         Fulfillment, related_name="lines", on_delete=models.CASCADE
     )
+    # Set when a single component of the bundle is fulfilled instead of whole bundles. In
+    # that case the quantity is the quantity of the component.
+    bundle_component = models.ForeignKey(
+        OrderLineBundleComponent,
+        related_name="fulfillment_lines",
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        db_index=False,
+    )
     quantity = models.PositiveIntegerField()
     stock = models.ForeignKey(
         "warehouse.Stock",
@@ -880,6 +941,11 @@ class FulfillmentLine(models.Model):
                 fields=["reason_reference"],
                 name="fulfillmentline_reason_ref_idx",
                 condition=Q(reason_reference__isnull=False),
+            ),
+            BTreeIndex(
+                fields=["bundle_component"],
+                name="fulfillmentline_component_idx",
+                condition=Q(bundle_component__isnull=False),
             ),
         ]
 

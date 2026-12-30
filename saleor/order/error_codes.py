@@ -39,6 +39,8 @@ class OrderErrorCode(Enum):
     NON_EDITABLE_GIFT_LINE = "non_editable_gift_line"
     NON_REMOVABLE_GIFT_LINE = "non_removable_gift_line"
     MISSING_ADDRESS_DATA = "missing_address_data"
+    BUNDLE_SELECTION_REQUIRED = "bundle_selection_required"
+    INVALID_BUNDLE_SELECTION = "invalid_bundle_selection"
 
 
 class OrderGrantRefundCreateErrorCode(Enum):

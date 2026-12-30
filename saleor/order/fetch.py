@@ -28,7 +28,7 @@ from ..product.models import (
     ProductVariant,
     ProductVariantChannelListing,
 )
-from .models import Order, OrderLine
+from .models import Order, OrderLine, OrderLineBundleComponent
 
 
 @dataclass
@@ -48,6 +48,11 @@ class OrderLineInfo:
     replace: bool = False
     warehouse_pk: UUID | None = None
     line_discounts: Iterable["OrderLineDiscount"] | None = None
+    # Components to save along with the line, when the line is created.
+    bundle_components: Iterable["OrderLineBundleComponent"] | None = None
+    # Set when the info describes a component, not the whole bundle ordered in the line.
+    # In that case `variant` and `quantity` refer to the component.
+    is_bundle_component: bool = False
 
 
 def fetch_order_info(order: "Order") -> OrderInfo:

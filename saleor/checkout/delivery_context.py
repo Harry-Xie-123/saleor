@@ -170,7 +170,11 @@ class CollectionPointInfo(DeliveryMethodBase):
 
 def is_shipping_required(lines: list["CheckoutLineInfo"]):
     """Check if shipping is required for given checkout lines."""
-    return any(line_info.product_type.is_shipping_required for line_info in lines)
+    return any(
+        line_info.product_type.is_shipping_required
+        or (line_info.bundle is not None and line_info.bundle.is_shipping_required)
+        for line_info in lines
+    )
 
 
 def get_valid_internal_shipping_methods_for_checkout_info(

@@ -22,6 +22,7 @@ from ..core.exceptions import (
 )
 from ..core.tracing import traced_atomic_transaction
 from ..core.utils.country import get_active_country
+from ..order.bundles import expand_bundle_lines
 from ..order.fetch import OrderLineInfo
 from ..order.models import OrderLine
 from ..product.models import ProductVariant, ProductVariantChannelListing
@@ -118,8 +119,10 @@ def allocate_stocks(
     )
 
     # allocation only applied to order lines with variants with track inventory
-    # set to True
-    order_lines_info = get_order_lines_with_track_inventory(order_lines_info)
+    # set to True; the components are allocated instead of the bundles
+    order_lines_info = get_order_lines_with_track_inventory(
+        expand_bundle_lines(order_lines_info)
+    )
     if not order_lines_info:
         return
 
@@ -182,6 +185,9 @@ def allocate_stocks(
 
     insufficient_stock: list[InsufficientStockData] = []
     allocations: list[Allocation] = []
+    has_bundle_components = any(
+        line_info.is_bundle_component for line_info in order_lines_info
+    )
     for line_info in order_lines_info:
         line_info.variant = cast(ProductVariant, line_info.variant)
         stock_allocations = variant_to_stocks[line_info.variant.pk]
@@ -193,6 +199,12 @@ def allocate_stocks(
             insufficient_stock,
         )
         allocations.extend(allocation_items)
+        if has_bundle_components:
+            # the following lines may need the same stock
+            for allocation in allocation_items:
+                quantity_allocation_for_stocks[allocation.stock_id] += (
+                    allocation.quantity_allocated
+                )
 
     if insufficient_stock:
         raise InsufficientStock(insufficient_stock)
@@ -368,12 +380,15 @@ def deallocate_stock(
     as needed of available in stock for order line, until deallocated all required
     quantity for the order line. If there is less quantity in stocks then
     raise an exception.
+    A component of a bundle may not be allocated at all, for instance when its
+    inventory wasn't tracked, so only the allocated quantity is released.
     """
     # local import: to be removed when all webhook logic will be moved outside plugin
     from .channel_stock_availability import (
         trigger_back_in_stock_in_channel_events_for_stocks,
     )
 
+    order_lines_data = expand_bundle_lines(order_lines_data)
     lines = [line_info.line for line_info in order_lines_data]
     lines_allocations = allocation_with_stock_qs_select_for_update().filter(
         order_line__in=lines
@@ -384,12 +399,15 @@ def deallocate_stock(
         line_to_allocations[allocation.order_line_id].append(allocation)
 
     allocations_to_update = []
-    stocks_to_update = []
+    stocks_map: dict[int, Stock] = {}
+    stocks_quantity_to_deallocate: dict[int, int] = defaultdict(int)
     not_dellocated_lines = []
     for line_info in order_lines_data:
         order_line = line_info.line
         quantity = line_info.quantity
         allocations = line_to_allocations[order_line.pk]
+        if line_info.is_bundle_component:
+            allocations = _get_component_allocations(allocations, line_info)
         quantity_dealocated = 0
         for allocation in allocations:
             quantity_to_deallocate = min(
@@ -399,17 +417,20 @@ def deallocate_stock(
                 allocation.quantity_allocated = (
                     allocation.quantity_allocated - quantity_to_deallocate
                 )
-                stock = allocation.stock
-                stock.quantity_allocated = (
-                    F("quantity_allocated") - quantity_to_deallocate
+                # the same stock may be allocated for many lines
+                stocks_map[allocation.stock_id] = allocation.stock
+                stocks_quantity_to_deallocate[allocation.stock_id] += (
+                    quantity_to_deallocate
                 )
-                stocks_to_update.append(stock)
                 quantity_dealocated += quantity_to_deallocate
                 allocations_to_update.append(allocation)
                 if quantity_dealocated == quantity:
                     break
-        if not quantity_dealocated == quantity:
+        if not quantity_dealocated == quantity and not line_info.is_bundle_component:
             not_dellocated_lines.append(order_line)
+
+    for stock_id, quantity in stocks_quantity_to_deallocate.items():
+        stocks_map[stock_id].quantity_allocated = F("quantity_allocated") - quantity
 
     allocations_before_update = list(
         Allocation.objects.filter(
@@ -446,10 +467,22 @@ def deallocate_stock(
             )
         )
 
-    Stock.objects.bulk_update(stocks_to_update, ["quantity_allocated"])
+    Stock.objects.bulk_update(stocks_map.values(), ["quantity_allocated"])
 
     if not_dellocated_lines:
         raise AllocationError(not_dellocated_lines)
+
+
+def _get_component_allocations(
+    allocations: Iterable[Allocation], line_info: "OrderLineInfo"
+) -> list[Allocation]:
+    """Return allocations of a single component from allocations of the bundle."""
+    assert line_info.variant
+    return [
+        allocation
+        for allocation in allocations
+        if allocation.stock.product_variant_id == line_info.variant.pk
+    ]
 
 
 @traced_atomic_transaction()
@@ -458,6 +491,7 @@ def increase_stock(
     warehouse: Warehouse,
     quantity: int,
     allocate: bool = False,
+    variant: ProductVariant | None = None,
 ):
     """Increse stock quantity for given `order_line` in a given warehouse.
 
@@ -468,18 +502,21 @@ def increase_stock(
     to `allocate` argument. If the order line has the allocation in this stock
     function increase `quantity_allocated`. If allocation does not exist function
     create a new allocation for this order line in this stock.
+    The stock of the `variant` is increased if provided, otherwise the stock of the
+    variant from the order line.
     """
-    assert order_line.variant
+    variant = variant or order_line.variant
+    assert variant
     stock = (
         stock_qs_select_for_update()
-        .filter(warehouse=warehouse, product_variant=order_line.variant)
+        .filter(warehouse=warehouse, product_variant=variant)
         .first()
     )
     if stock:
         stock.increase_stock(quantity, commit=True)
     else:
         stock = Stock.objects.create(
-            warehouse=warehouse, product_variant=order_line.variant, quantity=quantity
+            warehouse=warehouse, product_variant=variant, quantity=quantity
         )
     if allocate:
         allocation = order_line.allocations.filter(stock=stock).first()
@@ -525,6 +562,8 @@ def increase_allocations(
     calculate_stocks_with_shipping_zones: bool,
 ):
     """Increase allocation for order lines with appropriate quantity."""
+    order = lines_info[0].line.order
+    lines_info = get_order_lines_with_track_inventory(expand_bundle_lines(lines_info))
     line_pks = [info.line.pk for info in lines_info]
     allocations = list(
         allocation_with_stock_qs_select_for_update()
@@ -533,25 +572,31 @@ def increase_allocations(
     )
 
     # evaluate allocations query to trigger select_for_update lock
-    allocation_pks_to_delete = [alloc.pk for alloc in allocations]
-    allocation_quantity_map: dict[UUID, list] = defaultdict(list)
-
+    allocations_map: dict[UUID, list[Allocation]] = defaultdict(list)
     for alloc in allocations:
-        allocation_quantity_map[alloc.order_line.pk].append(alloc.quantity_allocated)
+        allocations_map[alloc.order_line.pk].append(alloc)
 
+    allocations_to_replace: list[Allocation] = []
     for line_info in lines_info:
-        allocated = sum(allocation_quantity_map[line_info.line.pk])
+        line_allocations = allocations_map[line_info.line.pk]
+        if line_info.is_bundle_component:
+            line_allocations = _get_component_allocations(line_allocations, line_info)
+        allocations_to_replace.extend(line_allocations)
+        allocated = sum(alloc.quantity_allocated for alloc in line_allocations)
         # line_info.quantity resembles amount to add, sum it with already allocated.
         line_info.quantity += allocated
 
     # Reduces quantity allocated for stocks from allocations, as `allocate_stocks`
     # will create new allocations.
-    stocks_to_update = _reduce_quantity_allocated_for_stocks(allocations=allocations)
+    stocks_to_update = _reduce_quantity_allocated_for_stocks(
+        allocations=allocations_to_replace
+    )
 
-    Allocation.objects.filter(pk__in=allocation_pks_to_delete).delete()
+    Allocation.objects.filter(
+        pk__in=[alloc.pk for alloc in allocations_to_replace]
+    ).delete()
     Stock.objects.bulk_update(stocks_to_update, ["quantity_allocated"])
 
-    order = lines_info[0].line.order
     country_code = get_active_country(
         channel, order.shipping_address, order.billing_address
     )
@@ -571,11 +616,12 @@ def decrease_allocations(
     requestor: T_REQUESTOR,
 ):
     """Decrease allocations for provided order lines."""
+    lines_info = expand_bundle_lines(lines_info)
     lines_to_deallocate = get_order_lines_to_deallocate(lines_info)
     if not lines_to_deallocate:
         return
     try:
-        deallocate_stock(lines_info, site_settings, requestor)
+        deallocate_stock(lines_to_deallocate, site_settings, requestor)
     except AllocationError as exc:
         Allocation.objects.order_by("stock_id").filter(
             order_line__in=exc.order_lines
@@ -598,6 +644,7 @@ def decrease_stock(
     function decrease it by given value.
     If allow_stock_to_be_exceeded flag is True then quantity could be < 0.
     """
+    order_lines_info = expand_bundle_lines(order_lines_info)
     decrease_allocations(order_lines_info, site_settings, requestor)
 
     order_lines_info = get_order_lines_with_track_inventory(order_lines_info)
@@ -741,20 +788,19 @@ def get_order_lines_to_deallocate(
     Case like turning on & off the track-inventory.
     """
 
-    order_lines_info_map = {
-        line_info.line.id: line_info for line_info in order_lines_info
-    }
-
-    lines_to_deallocate = []
-    existing_allocations = Allocation.objects.filter(
-        order_line_id__in=order_lines_info_map.keys(),
+    allocated_line_ids = set(
+        Allocation.objects.filter(
+            order_line_id__in=[line_info.line.id for line_info in order_lines_info],
+        )
+        .order_by()
+        .values_list("order_line_id", flat=True)
     )
-    for allocation in existing_allocations:
-        line_to_deallocate = order_lines_info_map.get(allocation.order_line_id)
-        if line_to_deallocate is None:
+    lines_to_deallocate = []
+    for line_info in order_lines_info:
+        if line_info.line.id not in allocated_line_ids:
             continue
-        _get_variant_for_order_line_info(line_to_deallocate)
-        lines_to_deallocate.append(line_to_deallocate)
+        _get_variant_for_order_line_info(line_info)
+        lines_to_deallocate.append(line_info)
 
     return lines_to_deallocate
 

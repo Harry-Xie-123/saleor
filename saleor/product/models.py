@@ -466,6 +466,47 @@ class ProductVariant(SortableModel, ModelWithMetadata, ModelWithExternalReferenc
         )
 
 
+class ProductVariantBundleOption(models.Model):
+    """A choice that the buyer makes when purchasing a bundle.
+
+    A variant with at least one option is a bundle.
+    """
+
+    variant = models.ForeignKey(
+        ProductVariant, related_name="bundle_options", on_delete=models.CASCADE
+    )
+    name = models.CharField(max_length=255)
+    is_required = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ("pk",)
+        app_label = "product"
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ProductVariantBundleItem(models.Model):
+    """A component that can be picked for a bundle option."""
+
+    option = models.ForeignKey(
+        ProductVariantBundleOption, related_name="items", on_delete=models.CASCADE
+    )
+    variant = models.ForeignKey(
+        ProductVariant, related_name="bundle_items", on_delete=models.CASCADE
+    )
+    quantity = models.PositiveIntegerField(default=1, validators=[MinValueValidator(1)])
+
+    class Meta:
+        ordering = ("pk",)
+        app_label = "product"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["option", "variant"], name="unique_bundle_option_variant"
+            )
+        ]
+
+
 class ProductVariantTranslation(Translation):
     product_variant = models.ForeignKey(
         ProductVariant, related_name="translations", on_delete=models.CASCADE

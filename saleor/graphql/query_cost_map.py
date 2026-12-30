@@ -270,6 +270,7 @@ COST_MAP = {
         "warehouse": {"complexity": 1},
     },
     "FulfillmentLine": {
+        "bundleComponent": {"complexity": 1},
         "orderLine": {"complexity": 1},
     },
     "GiftCard": {
@@ -319,7 +320,11 @@ COST_MAP = {
     },
     "OrderLine": {
         "allocations": {"complexity": 1},
+        "bundleComponents": {"complexity": 1},
         "thumbnail": {"complexity": 1},
+        "variant": {"complexity": 1},
+    },
+    "OrderLineBundleComponent": {
         "variant": {"complexity": 1},
     },
     "Page": {
@@ -371,12 +376,19 @@ COST_MAP = {
     "ProductVariant": {
         "assignedAttributes": {"complexity": 1, "multipliers": ["limit"]},
         "attributes": {"complexity": 1},
+        "bundleOptions": {"complexity": 1},
         "channelListings": {"complexity": 1},
         "images": {"complexity": 1},
         "media": {"complexity": 1},
         "pricing": {"complexity": 1},
         "product": {"complexity": 1},
         "revenue": {"complexity": 1},
+    },
+    "ProductVariantBundleItem": {
+        "variant": {"complexity": 1},
+    },
+    "ProductVariantBundleOption": {
+        "items": {"complexity": 1},
     },
     "ProductVariantChannelListing": {
         "channel": {"complexity": 1},

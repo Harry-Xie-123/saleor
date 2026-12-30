@@ -2,7 +2,7 @@ import logging
 from collections import defaultdict
 from copy import deepcopy
 from decimal import Decimal
-from typing import TYPE_CHECKING, Optional, TypedDict
+from typing import TYPE_CHECKING, NotRequired, Optional, TypedDict
 from uuid import UUID
 
 import graphene
@@ -46,6 +46,15 @@ from . import (
     OrderStatus,
     events,
 )
+from .bundles import (
+    copy_bundle_components,
+    get_component_price,
+    get_components_by_line,
+    get_components_demand,
+    get_unfulfilled_bundles_quantity,
+    refresh_bundles_quantity_fulfilled,
+    split_bundles_in_fulfillments,
+)
 from .events import (
     draft_order_created_from_replace_event,
     fulfillment_refunded_event,
@@ -54,7 +63,13 @@ from .events import (
     order_returned_event,
 )
 from .fetch import OrderLineInfo
-from .models import Fulfillment, FulfillmentLine, Order, OrderLine
+from .models import (
+    Fulfillment,
+    FulfillmentLine,
+    Order,
+    OrderLine,
+    OrderLineBundleComponent,
+)
 from .notifications import (
     send_fulfillment_confirmation_to_customer,
     send_order_canceled_confirmation,
@@ -63,6 +78,7 @@ from .notifications import (
     send_payment_confirmation,
 )
 from .utils import (
+    clean_bundle_quantities,
     clean_order_line_quantities,
     restock_fulfillment_lines,
     update_order_authorize_data,
@@ -74,6 +90,7 @@ from .utils import (
 if TYPE_CHECKING:
     from ..app.models import App
     from ..page.models import Page
+    from ..product.models import ProductVariant
     from ..site.models import SiteSettings
     from ..warehouse.models import Warehouse
     from ..webhook.models import Webhook
@@ -84,12 +101,19 @@ logger = logging.getLogger(__name__)
 
 OrderLineIDType = UUID
 QuantityType = int
+# Quantities of the order lines, and of the components processed separately, by their id.
+LinesWithQuantity = dict[
+    OrderLineIDType | int, tuple[QuantityType, OrderLine | OrderLineBundleComponent]
+]
 MARK_AS_PAID_TRANSACTION_NAME = "Mark-as-paid transaction"
 
 
 class OrderFulfillmentLineInfo(TypedDict):
     order_line: OrderLine
     quantity: int
+    # Set to fulfill a single component of the bundle. In that case the quantity is the
+    # quantity of the component.
+    bundle_component: NotRequired[OrderLineBundleComponent | None]
 
 
 WEBHOOK_EVENTS_FOR_ORDER_FULFILLED = {
@@ -538,7 +562,7 @@ def order_returned(
     order: "Order",
     user: User | None,
     app: Optional["App"],
-    returned_lines: list[tuple[QuantityType, OrderLine]],
+    returned_lines: list[tuple[QuantityType, OrderLine | OrderLineBundleComponent]],
 ):
     order_returned_event(order=order, user=user, app=app, returned_lines=returned_lines)
     update_order_status(order)
@@ -837,6 +861,7 @@ def cancel_fulfillment(
 
         fulfillment.status = FulfillmentStatus.CANCELED
         fulfillment.save(update_fields=["status"])
+        refresh_bundles_quantity_fulfilled([line.order_line for line in fulfillment])
         update_order_status(fulfillment.order)
         call_event(
             manager.fulfillment_canceled,
@@ -856,6 +881,8 @@ def decrease_fulfilled_quantity(fulfillment: Fulfillment) -> None:
     order_lines = []
     for line in fulfillment:
         order_line = line.order_line
+        if order_line.is_bundle:
+            continue
         order_line.quantity_fulfilled -= line.quantity
         order_lines.append(order_line)
     OrderLine.objects.bulk_update(order_lines, ["quantity_fulfilled"])
@@ -878,17 +905,25 @@ def approve_fulfillment(
         gift_card_lines_info = []
         insufficient_stocks = []
         fulfillment_lines = fulfillment.lines.all().prefetch_related(
-            "order_line__variant"
+            "order_line__variant", "bundle_component__variant"
         )
         for fulfillment_line in fulfillment_lines:
             order_line = fulfillment_line.order_line
-            variant = fulfillment_line.order_line.variant
+            component = fulfillment_line.bundle_component
+            if component and not component.variant:
+                # the deleted component doesn't have any stock
+                continue
+            variant = component.variant if component else order_line.variant
 
             stock = fulfillment_line.stock
 
             if stock is None:
                 warehouse_pk = None
-                if not allow_stock_to_be_exceeded:
+                # a bundle that was ordered without any component doesn't need a stock
+                requires_stock = (
+                    not order_line.is_bundle or order_line.bundle_components.exists()
+                )
+                if requires_stock and not allow_stock_to_be_exceeded:
                     error_data = InsufficientStockData(
                         variant=variant,
                         order_line=order_line,
@@ -905,6 +940,7 @@ def approve_fulfillment(
                     quantity=fulfillment_line.quantity,
                     variant=variant,
                     warehouse_pk=warehouse_pk,
+                    is_bundle_component=component is not None,
                 )
             )
             if order_line.is_gift_card:
@@ -1067,6 +1103,9 @@ def _increase_order_line_quantity(order_lines_info):
     order_lines = []
     for line_info in order_lines_info:
         line = line_info.line
+        if line.is_bundle:
+            # recalculated when the fulfillment lines are saved
+            continue
         line.quantity_fulfilled += line_info.quantity
         order_lines.append(line)
 
@@ -1116,6 +1155,7 @@ def _create_fulfillment_lines(
                     {
                         "order_line": (OrderLine),
                         "quantity": (int),
+                        "bundle_component": (OrderLineBundleComponent | None),
                     },
                     ...
                 ]
@@ -1140,7 +1180,18 @@ def _create_fulfillment_lines(
 
     """
     lines = [line_data["order_line"] for line_data in lines_data]
-    variants = [line.variant for line in lines if line.variant]
+    components = get_components_demand(lines)
+    variants = [line.variant for line in lines if line.variant and not line.is_bundle]
+    variants.extend(
+        component.variant
+        for line_components in components.values()
+        for component in line_components
+    )
+    variants.extend(
+        component.variant
+        for line in lines_data
+        if (component := line.get("bundle_component")) and component.variant
+    )
     stocks = (
         Stock.objects.for_channel_or_country(
             channel_slug, include_shipping_zones=calculate_stocks_with_shipping_zones
@@ -1153,42 +1204,68 @@ def _create_fulfillment_lines(
     for stock in stocks:
         variant_to_stock[stock.product_variant_id].append(stock)
 
-    insufficient_stocks = []
+    insufficient_stocks: list[InsufficientStockData] = []
     fulfillment_lines = []
     lines_info = []
     for line in lines_data:
         quantity = line["quantity"]
         order_line = line["order_line"]
         if quantity > 0:
-            variant = order_line.variant
-            stock = None
-            if variant:
-                line_stocks = variant_to_stock.get(variant.id)
-                stock = line_stocks[0] if line_stocks else None
+            component = line.get("bundle_component")
+            variant = component.variant if component else order_line.variant
+            stock_variants: list[ProductVariant | None]
+            if component:
+                # the deleted component doesn't have any stock
+                stock_variants = [variant] if variant else []
+            elif order_line.is_bundle:
+                stock_variants = [
+                    line_component.variant
+                    for line_component in components[order_line.pk]
+                ]
+            else:
+                stock_variants = [variant]
+            line_stocks = [
+                variant_to_stock[stock_variant.id][0]
+                if stock_variant and stock_variant.id in variant_to_stock
+                else None
+                for stock_variant in stock_variants
+            ]
 
             # If there is no stock but allow_stock_to_be_exceeded == True
             # we proceed with fulfilling the order, treat as error otherwise
-            if stock is None and not allow_stock_to_be_exceeded:
-                error_data = InsufficientStockData(
-                    variant=variant,
-                    order_line=order_line,
-                    warehouse_pk=warehouse_pk,
-                    available_quantity=0,
+            if None in line_stocks and not allow_stock_to_be_exceeded:
+                insufficient_stocks.extend(
+                    InsufficientStockData(
+                        variant=stock_variant,
+                        order_line=order_line,
+                        warehouse_pk=warehouse_pk,
+                        available_quantity=0,
+                    )
+                    for stock_variant, stock in zip(
+                        stock_variants, line_stocks, strict=True
+                    )
+                    if stock is None
                 )
-                insufficient_stocks.append(error_data)
                 continue
 
-            lines_info.append(
-                OrderLineInfo(
-                    line=order_line,
-                    quantity=quantity,
-                    variant=variant,
-                    warehouse_pk=warehouse_pk,
+            # The fulfillment line of a bundle stores the stock of any component. It
+            # determines the warehouse, which is the same for all of them.
+            stock = next((stock for stock in line_stocks if stock is not None), None)
+
+            if variant or not component:
+                lines_info.append(
+                    OrderLineInfo(
+                        line=order_line,
+                        quantity=quantity,
+                        variant=variant,
+                        warehouse_pk=warehouse_pk,
+                        is_bundle_component=component is not None,
+                    )
                 )
-            )
             fulfillment_line = FulfillmentLine(
                 order_line=order_line,
                 fulfillment=fulfillment,
+                bundle_component=component,
                 quantity=quantity,
                 stock=stock,
             )
@@ -1284,20 +1361,34 @@ def create_fulfillments(
     )
 
     order_line_quantities_to_fulfill: defaultdict[UUID, list[int]] = defaultdict(list)
+    components_quantities_to_fulfill: defaultdict[int, int] = defaultdict(int)
     for _, lines in fulfillment_lines_for_warehouses.items():
         for line in lines:
             order_line = line["order_line"]
-            order_line_quantities_to_fulfill[order_line.pk].append(line["quantity"])
+            quantities = order_line_quantities_to_fulfill[order_line.pk]
+            if component := line.get("bundle_component"):
+                components_quantities_to_fulfill[component.pk] += line["quantity"]
+            else:
+                quantities.append(line["quantity"])
 
     with traced_atomic_transaction():
         # refresh order lines from db to prevent race condition
         order_lines = order_lines_qs_select_for_update().filter(
             pk__in=order_line_quantities_to_fulfill.keys()
         )
+        ordinary_lines = [line for line in order_lines if not line.is_bundle]
         quantities_for_lines: list[list[int]] = [
-            order_line_quantities_to_fulfill[line.pk] for line in order_lines
+            order_line_quantities_to_fulfill[line.pk] for line in ordinary_lines
         ]
-        clean_order_line_quantities(order_lines, quantities_for_lines)
+        clean_order_line_quantities(ordinary_lines, quantities_for_lines)
+        clean_bundle_quantities(
+            [line for line in order_lines if line.is_bundle],
+            {
+                line_id: sum(quantities)
+                for line_id, quantities in order_line_quantities_to_fulfill.items()
+            },
+            components_quantities_to_fulfill,
+        )
 
         for warehouse_pk in fulfillment_lines_for_warehouses:
             fulfillment = Fulfillment.objects.create(
@@ -1322,6 +1413,9 @@ def create_fulfillments(
                 call_event(manager.tracking_number_updated, fulfillment)
 
         FulfillmentLine.objects.bulk_create(fulfillment_lines)
+        refresh_bundles_quantity_fulfilled(
+            [line.order_line for line in fulfillment_lines]
+        )
         order.refresh_from_db()
         if auto_approved:
             order_fulfilled(
@@ -1347,10 +1441,17 @@ def create_fulfillments(
 
 
 def _get_fulfillment_line_if_exists(
-    fulfillment_lines: list[FulfillmentLine], order_line_id, stock_id=None
+    fulfillment_lines: list[FulfillmentLine],
+    order_line_id,
+    stock_id=None,
+    bundle_component_id=None,
 ):
     for line in fulfillment_lines:
-        if line.order_line_id == order_line_id and line.stock_id == stock_id:
+        if (
+            line.order_line_id == order_line_id
+            and line.stock_id == stock_id
+            and line.bundle_component_id == bundle_component_id
+        ):
             return line
     return None
 
@@ -1360,6 +1461,7 @@ def _get_fulfillment_line(
     lines_in_target_fulfillment: list[FulfillmentLine],
     order_line_id: OrderLineIDType,
     stock_id: int | None = None,
+    bundle_component_id: int | None = None,
 ) -> tuple[FulfillmentLine, bool]:
     """Get fulfillment line if extists or create new fulfillment line object."""
     # Check if line for order_line_id and stock_id does not exist in DB.
@@ -1367,6 +1469,7 @@ def _get_fulfillment_line(
         lines_in_target_fulfillment,
         order_line_id,
         stock_id,
+        bundle_component_id,
     )
     fulfillment_line_existed = True
     if not moved_line:
@@ -1376,6 +1479,7 @@ def _get_fulfillment_line(
         moved_line = FulfillmentLine(
             fulfillment=target_fulfillment,
             order_line_id=order_line_id,
+            bundle_component_id=bundle_component_id,
             stock_id=stock_id,
             quantity=0,
         )
@@ -1396,14 +1500,22 @@ def _move_order_lines_to_target_fulfillment(
     lines_to_dellocate: list[OrderLineInfo] = []
     # transaction ensures consistent data in order lines and fulfillment lines
     with traced_atomic_transaction():
+        components = get_components_by_line(
+            [line_data.line for line_data in order_lines_to_move]
+        )
         for line_data in order_lines_to_move:
             line_to_move = line_data.line
             quantity_to_move = line_data.quantity
 
             # calculate the quantity fulfilled/unfulfilled to move
-            unfulfilled_to_move = min(
-                line_to_move.quantity_unfulfilled, quantity_to_move
+            quantity_unfulfilled = (
+                get_unfulfilled_bundles_quantity(
+                    line_to_move, components.get(line_to_move.pk, [])
+                )
+                if line_to_move.is_bundle
+                else line_to_move.quantity_unfulfilled
             )
+            unfulfilled_to_move = min(quantity_unfulfilled, quantity_to_move)
             line_to_move.quantity_fulfilled += unfulfilled_to_move
 
             reason = ""
@@ -1445,6 +1557,7 @@ def _move_order_lines_to_target_fulfillment(
             fulfillment_lines_to_create
         )
         OrderLine.objects.bulk_update(order_lines_to_update, ["quantity_fulfilled"])
+        refresh_bundles_quantity_fulfilled(order_lines_to_update)
     return created_fulfillment_lines
 
 
@@ -1469,6 +1582,7 @@ def _move_fulfillment_lines_to_target_fulfillment(
                 lines_in_target_fulfillment=lines_in_target_fulfillment,
                 order_line_id=fulfillment_line.order_line_id,
                 stock_id=fulfillment_line.stock_id,
+                bundle_component_id=fulfillment_line.bundle_component_id,
             )
 
             # calculate the quantity fulfilled/unfulfilled/to move
@@ -1681,6 +1795,7 @@ def create_replace_order(
 
         lines_to_create = list(order_line_to_create.values())
         OrderLine.objects.bulk_create(lines_to_create)
+        copy_bundle_components(order_line_to_create)
 
         draft_order_created_from_replace_event(
             draft_order=replace_order,
@@ -1823,7 +1938,7 @@ def create_return_fulfillment(
             reason_reference=reason_reference,
             order_lines_reason_data=order_lines_reason_data,
         )
-        returned_lines: dict[OrderLineIDType, tuple[QuantityType, OrderLine]] = {}
+        returned_lines: LinesWithQuantity = {}
         order_lines_with_fulfillment = OrderLine.objects.in_bulk(
             [line_data.line.order_line_id for line_data in fulfillment_lines]
         )
@@ -1831,6 +1946,9 @@ def create_return_fulfillment(
             returned_lines[line_data.line.id] = (line_data.quantity, line_data.line)
         for line_data in fulfillment_lines:
             order_line = order_lines_with_fulfillment[line_data.line.order_line_id]
+            if component := line_data.line.bundle_component:
+                _add_component_quantity(returned_lines, component, line_data.quantity)
+                continue
             returned_line = returned_lines.get(order_line.id)
             if returned_line:
                 quantity, line = returned_line
@@ -1943,14 +2061,17 @@ def create_fulfillments_for_returned_products(
     If the fulfillment line has refunded status it will be moved to
     returned_and_refunded
     """
-    return_order_lines = [data for data in order_lines if not data.replace]
-    return_fulfillment_lines = [data for data in fulfillment_lines if not data.replace]
-
     shipping_refund_amount = __get_shipping_refund_amount(
         refund_shipping_costs, amount, order.shipping_price_gross_amount
     )
     total_refund_amount = None
     with traced_atomic_transaction():
+        fulfillment_lines = split_bundles_in_fulfillments(fulfillment_lines)
+        return_order_lines = [data for data in order_lines if not data.replace]
+        return_fulfillment_lines = [
+            data for data in fulfillment_lines if not data.replace
+        ]
+
         if refund and payment:
             total_refund_amount = _process_refund(
                 user=user,
@@ -2011,10 +2132,19 @@ def create_fulfillments_for_returned_products(
     return return_fulfillment, replace_fulfillment, new_order
 
 
+def _add_component_quantity(
+    lines: LinesWithQuantity,
+    component: OrderLineBundleComponent,
+    quantity: QuantityType,
+):
+    previous_quantity, _ = lines.get(component.pk, (0, component))
+    lines[component.pk] = (previous_quantity + quantity, component)
+
+
 def _calculate_refund_amount(
     return_order_lines: list[OrderLineInfo],
     return_fulfillment_lines: list[FulfillmentLineData],
-    lines_to_refund: dict[OrderLineIDType, tuple[QuantityType, OrderLine]],
+    lines_to_refund: LinesWithQuantity,
 ) -> Decimal:
     refund_amount = Decimal(0)
     for line_data in return_order_lines:
@@ -2032,6 +2162,15 @@ def _calculate_refund_amount(
         if line_data.line.fulfillment.status == FulfillmentStatus.REFUNDED:
             continue
         order_line = order_lines_with_fulfillment[line_data.line.order_line_id]
+        if component := line_data.line.bundle_component:
+            refund_amount += get_component_price(
+                order_line,
+                component,
+                order_line.unit_price_gross_amount,
+                line_data.quantity,
+            )
+            _add_component_quantity(lines_to_refund, component, line_data.quantity)
+            continue
         refund_amount += line_data.quantity * order_line.unit_price_gross_amount
 
         data_from_all_refunded_lines = lines_to_refund.get(order_line.id)
@@ -2056,7 +2195,7 @@ def _process_refund(
     refund_shipping_costs: bool,
     manager: "PluginsManager",
 ):
-    lines_to_refund: dict[OrderLineIDType, tuple[QuantityType, OrderLine]] = {}
+    lines_to_refund: LinesWithQuantity = {}
     refund_data = RefundData(
         order_lines_to_refund=order_lines_to_refund,
         fulfillment_lines_to_refund=fulfillment_lines_to_refund,

@@ -23,6 +23,7 @@ from ...order.models import (
     OrderGrantedRefund,
     OrderGrantedRefundLine,
     OrderLine,
+    OrderLineBundleComponent,
 )
 from ...payment.models import TransactionEvent, TransactionItem
 from ...shipping.interface import ShippingMethodData
@@ -191,6 +192,31 @@ class OrderGrantedRefundLinesByOrderGrantedRefundIdLoader(
         return [
             refund_lines_map.get(granted_refund_id, []) for granted_refund_id in keys
         ]
+
+
+class BundleComponentsByOrderLineIdLoader(
+    DataLoader[UUID, list[OrderLineBundleComponent]]
+):
+    context_key = "bundle_components_by_orderline_id"
+
+    def batch_load(self, keys: Iterable[UUID]):
+        components = OrderLineBundleComponent.objects.using(
+            self.database_connection_name
+        ).filter(order_line_id__in=keys)
+        components_map: dict[UUID, list[OrderLineBundleComponent]] = defaultdict(list)
+        for component in components:
+            components_map[component.order_line_id].append(component)
+        return [components_map[order_line_id] for order_line_id in keys]
+
+
+class OrderLineBundleComponentByIdLoader(DataLoader[int, OrderLineBundleComponent]):
+    context_key = "order_line_bundle_component_by_id"
+
+    def batch_load(self, keys: Iterable[int]):
+        components = OrderLineBundleComponent.objects.using(
+            self.database_connection_name
+        ).in_bulk(keys)
+        return [components.get(component_id) for component_id in keys]
 
 
 class AllocationsByOrderLineIdLoader(DataLoader[UUID, list[Allocation]]):

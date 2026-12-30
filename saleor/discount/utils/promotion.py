@@ -34,6 +34,7 @@ from ...product.models import (
     Product,
     ProductChannelListing,
     ProductVariant,
+    ProductVariantBundleOption,
     ProductVariantChannelListing,
 )
 from ...warehouse.availability import check_stock_quantity_bulk
@@ -330,7 +331,9 @@ def _get_best_gift_reward(
             rule_gifts.values("productvariant_id").filter(
                 productvariant_id=OuterRef("id")
             )
-        )
+        ),
+        # there is nobody to choose the components when the gift is added
+        ~Exists(ProductVariantBundleOption.objects.filter(variant_id=OuterRef("id"))),
     )
     variant_ids_with_insufficient_stock = set()
     if not variants:

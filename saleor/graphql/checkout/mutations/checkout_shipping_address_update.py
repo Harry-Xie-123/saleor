@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 
 from ....checkout import AddressType, models
 from ....checkout.actions import call_checkout_info_event
+from ....checkout.bundles import get_bundles_demand
 from ....checkout.error_codes import CheckoutErrorCode
 from ....checkout.fetch import (
     CheckoutLineInfo,
@@ -114,6 +115,7 @@ class CheckoutShippingAddressUpdate(AddressMetadataMixin, BaseMutation, I18nMixi
             replace=True,
             existing_lines=lines,
             check_reservations=is_reservation_enabled(site.settings),
+            bundles_demand=get_bundles_demand(lines),
             calculate_stocks_with_shipping_zones=site.settings.use_legacy_shipping_zone_stock_availability,
         )
 

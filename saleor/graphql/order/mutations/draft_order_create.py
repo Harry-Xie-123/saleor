@@ -14,6 +14,7 @@ from ....discount.utils.voucher import (
 )
 from ....order import OrderOrigin, OrderStatus, events, models
 from ....order.actions import call_order_event
+from ....order.bundles import get_bundle_choices
 from ....order.error_codes import OrderErrorCode
 from ....order.search import update_order_search_vector
 from ....order.utils import (
@@ -30,7 +31,7 @@ from ...account.types import AddressInput
 from ...app.dataloaders import get_app_promise
 from ...core import ResolveInfo
 from ...core.context import SyncWebhookControlContext
-from ...core.descriptions import DEPRECATED_IN_3X_INPUT
+from ...core.descriptions import ADDED_IN_324, DEPRECATED_IN_3X_INPUT
 from ...core.doc_category import DOC_CATEGORY_ORDERS
 from ...core.enums import LanguageCodeEnum
 from ...core.mutations import ModelWithRestrictedChannelAccessMutation
@@ -39,11 +40,16 @@ from ...core.types import BaseInputObjectType, NonNullList, OrderError
 from ...core.utils import from_global_id_or_error
 from ...meta.inputs import MetadataInput, MetadataInputDescription
 from ...plugins.dataloaders import get_plugin_manager_promise
+from ...product.bundle_selections import (
+    BundleSelectionInput,
+    resolve_bundles_from_input,
+)
 from ...product.types import ProductVariant
 from ...shipping.utils import get_shipping_model_by_object_id
 from ...site.dataloaders import get_site_promise
 from ..types import Order
 from ..utils import (
+    ORDER_BUNDLE_ERROR_CODES,
     OrderLineData,
     validate_product_is_published_in_channel,
     validate_variant_channel_listings,
@@ -79,6 +85,15 @@ class OrderLineCreateInput(OrderLineInput):
             "Custom price of the item."
             "When the line with the same variant "
             "will be provided multiple times, the last price will be used."
+        ),
+    )
+    bundle_selections = NonNullList(
+        BundleSelectionInput,
+        required=False,
+        description=(
+            "Items chosen for the options of the bundle. Required when the variant has "
+            "any required option. Lines with the same variant and choices are merged."
+            + ADDED_IN_324
         ),
     )
 
@@ -320,7 +335,7 @@ class DraftOrderCreate(
         if not lines:
             return
         grouped_lines_data: list[OrderLineData] = []
-        lines_data_map: dict[str, OrderLineData] = defaultdict(OrderLineData)
+        lines_data_map: dict[tuple, OrderLineData] = defaultdict(OrderLineData)
 
         variant_pks = cls.get_global_ids_or_error(
             [line.get("variant_id") for line in lines], ProductVariant, "variant_id"
@@ -329,6 +344,9 @@ class DraftOrderCreate(
         variants = [data.variant for data in variants_data.values()]
         validate_product_is_published_in_channel(variants, channel)
         validate_variant_channel_listings(variants, channel)
+        bundles = resolve_bundles_from_input(
+            lines, channel.id, ORDER_BUNDLE_ERROR_CODES
+        )
         quantities = [line.get("quantity") for line in lines]
         if not all(quantity > 0 for quantity in quantities):
             raise ValidationError(
@@ -340,7 +358,7 @@ class DraftOrderCreate(
                 }
             )
 
-        for line in lines:
+        for line, bundle in zip(lines, bundles, strict=True):
             variant_id = line.get("variant_id")
             variant_data = variants_data[variant_id]
             variant = variant_data.variant
@@ -352,14 +370,16 @@ class DraftOrderCreate(
                     variant=variant,
                     price_override=custom_price,
                     rules_info=variant_data.rules_info,
+                    bundle=bundle,
                 )
                 grouped_lines_data.append(line_data)
             else:
-                line_data = lines_data_map[variant.id]
+                line_data = lines_data_map[(variant.id, get_bundle_choices(bundle))]
                 line_data.variant_id = variant.id
                 line_data.variant = variant
                 line_data.price_override = custom_price
                 line_data.rules_info = variant_data.rules_info
+                line_data.bundle = bundle
 
             if (quantity := line.get("quantity")) is not None:
                 line_data.quantity += quantity

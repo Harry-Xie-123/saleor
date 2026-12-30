@@ -55,6 +55,13 @@ All notable, unreleased changes to this project will be documented in this file.
 
 ### GraphQL API
 
+- Added configurable product bundles. A product variant becomes a bundle when it has at least one option, such as a size or a frame, with other variants to choose from.
+  - Added the `productVariantBundleOptionCreate`, `productVariantBundleOptionUpdate` and `productVariantBundleOptionDelete` mutations, and the `isBundle` and `bundleOptions` fields on `ProductVariant`. `quantityAvailable` of a bundle and `isAvailable` of its product are calculated from the stocks of the items that can be chosen.
+  - Added the `bundleSelections` input to the lines of `checkoutCreate`, `checkoutLinesAdd` and `checkoutLinesUpdate`, and the `bundleSelections` field on `CheckoutLine`. The price of the line is the price of the bundle increased by the prices of the chosen items. Stocks of the chosen items are checked, reserved, allocated and decreased instead of the stock of the bundle.
+  - Added the `isBundle` and `bundleComponents` fields on `OrderLine`. They describe the bundle as it was when the order was placed.
+  - Added the `bundleSelections` input to the lines of `draftOrderCreate` and `orderLinesCreate`. Prices of draft orders follow the current prices of the chosen items.
+  - Added the `bundleComponentId` input to the lines of `orderFulfill` and to the fulfillment lines of `orderFulfillmentReturnProducts`. It allows shipping and returning a single component of the bundle. Added the `bundleComponent` field on `FulfillmentLine` and the `quantityFulfilled` field on `OrderLineBundleComponent`. The status of the order is based on the quantities of the components.
+  - Added the `BUNDLE_SELECTION_REQUIRED` and `INVALID_BUNDLE_SELECTION` checkout and order error codes. Bundles are never used as gifts of order promotions.
 - Added `stockAvailability` and `stocks` filters to the `productVariants` query `where` input, allowing variants to be filtered by their stock status and stock quantity for a given channel - #17689 by @ayesha-waris
 - `lines` input on the `checkoutCreate` mutation is no longer required. When omitted, a checkout with no lines is created.
 - Removed the deprecated `availableShippingMethods` field from the `Order` type. Use `shippingMethods` instead.

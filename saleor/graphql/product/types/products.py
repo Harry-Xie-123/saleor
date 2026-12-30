@@ -68,6 +68,7 @@ from ...core.context import (
 )
 from ...core.descriptions import (
     ADDED_IN_323,
+    ADDED_IN_324,
     DEPRECATED_IN_3X_INPUT,
     DEPRECATED_PRODUCT_RATING,
     RICH_CONTENT,
@@ -126,8 +127,7 @@ from ...translations.types import (
 from ...utils import get_user_or_app_from_context
 from ...utils.filters import reporting_period_to_date
 from ...warehouse.dataloaders import (
-    AvailableQuantityByProductVariantIdAndChannelSlugLoader,
-    AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader,
+    AvailableQuantityWithBundlesLoader,
     PreorderQuantityReservedByVariantChannelListingIdLoader,
     StocksByProductVariantIdLoader,
     StocksWithAvailableQuantityByProductVariantIdAndChannelSlugLoader,
@@ -157,6 +157,7 @@ from ..dataloaders import (
     VariantChannelListingByVariantIdLoader,
     VariantsChannelListingByProductIdAndChannelSlugLoader,
 )
+from ..dataloaders.bundles import BundleOptionsByVariantIdLoader
 from ..enums import ProductMediaType, ProductTypeKindEnum, VariantAttributeScope
 from ..filters.product_variant import (
     ProductVariantFilterInput,
@@ -427,6 +428,21 @@ class ProductVariant(ChannelContextType[models.ProductVariant]):
             ),
         ),
     )
+    is_bundle = graphene.Boolean(
+        required=True,
+        description=(
+            "Determines if the variant is a bundle, which means that it has at least "
+            "one bundle option." + ADDED_IN_324
+        ),
+    )
+    bundle_options = NonNullList(
+        "saleor.graphql.product.types.bundles.ProductVariantBundleOption",
+        required=True,
+        description=(
+            "Choices to make when purchasing the bundle, in order of creation. Empty "
+            "when the variant is not a bundle." + ADDED_IN_324
+        ),
+    )
     created = DateTime(
         required=True,
         description="The date and time when the product variant was created.",
@@ -594,19 +610,37 @@ class ProductVariant(ChannelContextType[models.ProductVariant]):
 
             return channel_listing.then(calculate_available_per_channel)
 
-        if not root.node.track_inventory:
-            return global_quantity_limit_per_checkout
+        def load_available_quantity(bundle_options):
+            if not bundle_options and not root.node.track_inventory:
+                return global_quantity_limit_per_checkout
+            return AvailableQuantityWithBundlesLoader(info.context).load(
+                (root.node.id, country_code, channel_slug)
+            )
 
-        include_shipping_zones = (
-            site.settings.use_legacy_shipping_zone_stock_availability
+        return (
+            BundleOptionsByVariantIdLoader(info.context)
+            .load(root.node.id)
+            .then(load_available_quantity)
         )
-        if include_shipping_zones:
-            return AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader(
-                info.context
-            ).load((root.node.id, country_code, channel_slug))
-        return AvailableQuantityByProductVariantIdAndChannelSlugLoader(
-            info.context
-        ).load((root.node.id, channel_slug))
+
+    @staticmethod
+    def resolve_is_bundle(root: ChannelContext[models.ProductVariant], info):
+        return (
+            BundleOptionsByVariantIdLoader(info.context).load(root.node.id).then(bool)
+        )
+
+    @staticmethod
+    def resolve_bundle_options(root: ChannelContext[models.ProductVariant], info):
+        return (
+            BundleOptionsByVariantIdLoader(info.context)
+            .load(root.node.id)
+            .then(
+                lambda options: [
+                    ChannelContext(node=option, channel_slug=root.channel_slug)
+                    for option in options
+                ]
+            )
+        )
 
     @classmethod
     def resolve_assigned_attribute(
@@ -1290,28 +1324,15 @@ class Product(ChannelContextType[models.Product]):
 
         def calculate_is_available(quantities):
             for qty in quantities:
-                if qty > 0:
+                # `None` means that the quantity is not limited
+                if qty is None or qty > 0:
                     return True
             return False
 
-        include_shipping_zones = (
-            site.settings.use_legacy_shipping_zone_stock_availability
-        )
-
         def load_variants_availability(variants):
-            if include_shipping_zones:
-                country_keys = [
-                    (variant.id, country_code, channel_slug) for variant in variants
-                ]
-                return (
-                    AvailableQuantityByProductVariantIdCountryCodeAndChannelSlugLoader(
-                        info.context
-                    ).load_many(country_keys)
-                )
-            channel_keys = [(variant.id, channel_slug) for variant in variants]
-            return AvailableQuantityByProductVariantIdAndChannelSlugLoader(
-                info.context
-            ).load_many(channel_keys)
+            return AvailableQuantityWithBundlesLoader(info.context).load_many(
+                [(variant.id, country_code, channel_slug) for variant in variants]
+            )
 
         def check_variant_availability():
             if has_required_permissions and not channel_slug:

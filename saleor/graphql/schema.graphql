@@ -7421,6 +7421,20 @@ type ProductVariant implements Node & ObjectWithMetadata & ObjectWithAttributes 
     countryCode: CountryCode @deprecated(reason: "Use `address` argument instead.")
   ): Int
 
+  """
+  Determines if the variant is a bundle, which means that it has at least one bundle option.
+  
+  Added in Saleor 3.24.
+  """
+  isBundle: Boolean!
+
+  """
+  Choices to make when purchasing the bundle, in order of creation. Empty when the variant is not a bundle.
+  
+  Added in Saleor 3.24.
+  """
+  bundleOptions: [ProductVariantBundleOption!]!
+
   """The date and time when the product variant was created."""
   created: DateTime!
 
@@ -9859,6 +9873,41 @@ type ProductVariantTranslatableContent implements Node @doc(category: "Products"
   attributeValues: [AttributeValueTranslatableContent!]!
 }
 
+"""
+Represents a choice made by the customer when purchasing a bundle.
+
+Added in Saleor 3.24.
+"""
+type ProductVariantBundleOption implements Node @doc(category: "Products") {
+  """The ID of the bundle option."""
+  id: ID!
+
+  """The name of the option."""
+  name: String!
+
+  """Determines if an item needs to be chosen to purchase the bundle."""
+  isRequired: Boolean!
+
+  """List of items, from which a single one can be chosen."""
+  items: [ProductVariantBundleItem!]!
+}
+
+"""
+Represents an item that can be chosen for the option of a bundle.
+
+Added in Saleor 3.24.
+"""
+type ProductVariantBundleItem implements Node @doc(category: "Products") {
+  """The ID of the bundle item."""
+  id: ID!
+
+  """The product variant supplied when the item is chosen."""
+  variant: ProductVariant!
+
+  """The quantity of the variant included in a single bundle."""
+  quantity: Int!
+}
+
 """Represents availability of a product in the storefront."""
 type ProductPricingInfo @doc(category: "Products") {
   """Whether it is in sale or not."""
@@ -11698,6 +11747,13 @@ type CheckoutLine implements Node & ObjectWithMetadata @doc(category: "Checkout"
   isGift: Boolean
 
   """
+  Items chosen for the options of the bundle. Empty when the variant is not a bundle.
+  
+  Added in Saleor 3.24.
+  """
+  bundleSelections: [CheckoutLineBundleSelection!]!
+
+  """
   Reason explaining why a custom price was set on the line, provided by the app that set the price override.
   
   Added in Saleor 3.23.
@@ -11730,6 +11786,23 @@ The variant assigned to the checkout line is not available.Placing the order wil
 type CheckoutLineProblemVariantNotAvailable @doc(category: "Checkout") {
   """The line that has variant that is not available."""
   line: CheckoutLine!
+}
+
+"""
+Represents the item chosen for a single option of a bundle.
+
+Added in Saleor 3.24.
+"""
+type CheckoutLineBundleSelection @doc(category: "Checkout") {
+  """
+  The bundle option. The field value is `null` when the option has been deleted.
+  """
+  option: ProductVariantBundleOption
+
+  """
+  The item chosen for the option. The field value is `null` when the item has been removed from the option.
+  """
+  item: ProductVariantBundleItem
 }
 
 """
@@ -12303,6 +12376,13 @@ type FulfillmentLine implements Node @doc(category: "Orders") {
   orderLine: OrderLine
 
   """
+  The component of the bundle, when it was fulfilled separately. In that case `quantity` is the number of the component items. The field value is `null` for whole bundles and other products.
+  
+  Added in Saleor 3.24.
+  """
+  bundleComponent: OrderLineBundleComponent
+
+  """
   Reason for returning this fulfillment line.
   
   Added in Saleor 3.23.
@@ -12370,7 +12450,9 @@ type OrderLine implements Node & ObjectWithMetadata @doc(category: "Orders") {
   """Number of variant items ordered."""
   quantity: Int!
 
-  """Number of variant items fulfilled."""
+  """
+  Number of variant items fulfilled. For bundles, the number of bundles with all components fulfilled.
+  """
   quantityFulfilled: Int!
 
   """Rate of tax applied on product variant."""
@@ -12496,6 +12578,20 @@ type OrderLine implements Node & ObjectWithMetadata @doc(category: "Orders") {
   """
   isGift: Boolean
 
+  """
+  Determines if the line was ordered as a bundle. Doesn't change when the variant is modified afterwards.
+  
+  Added in Saleor 3.24.
+  """
+  isBundle: Boolean!
+
+  """
+  Components chosen for the bundle, stored as they were when the order was placed. Empty when the line is not a bundle.
+  
+  Added in Saleor 3.24.
+  """
+  bundleComponents: [OrderLineBundleComponent!]!
+
   """List of applied discounts"""
   discounts: [OrderLineDiscount!]
 }
@@ -12525,6 +12621,44 @@ type Allocation implements Node @doc(category: "Products") {
   Requires one of the following permissions: MANAGE_PRODUCTS, MANAGE_ORDERS.
   """
   warehouse: Warehouse!
+}
+
+"""
+Represents the component of the ordered bundle.
+
+Added in Saleor 3.24.
+"""
+type OrderLineBundleComponent implements Node @doc(category: "Orders") {
+  """ID of the component of the ordered bundle."""
+  id: ID!
+
+  """Name of the option that the item was chosen for."""
+  optionName: String!
+
+  """Name of the product of the component."""
+  productName: String!
+
+  """Name of the product variant of the component."""
+  variantName: String!
+
+  """SKU of the product variant."""
+  productSku: String
+
+  """
+  The ordered product variant. The field value is `null` when the variant has been deleted. Requires one of the following permissions to include the unpublished items: MANAGE_ORDERS, MANAGE_DISCOUNTS, MANAGE_PRODUCTS.
+  """
+  variant: ProductVariant
+
+  """Quantity of the component in a single bundle."""
+  quantity: Int!
+
+  """
+  Quantity of the component fulfilled for the whole order line, both separately and in whole bundles.
+  """
+  quantityFulfilled: Int!
+
+  """Price of a single item, included in the price of the bundle."""
+  unitPrice: Money!
 }
 
 """Represent the discount applied to order line."""
@@ -13427,6 +13561,8 @@ enum OrderErrorCode @doc(category: "Orders") {
   NON_EDITABLE_GIFT_LINE
   NON_REMOVABLE_GIFT_LINE
   MISSING_ADDRESS_DATA
+  BUNDLE_SELECTION_REQUIRED
+  INVALID_BUNDLE_SELECTION
 }
 
 enum AddressTypeEnum {
@@ -19211,6 +19347,57 @@ type Mutation {
     """SKU of a product variant to update."""
     sku: String
   ): ProductVariantUpdate @doc(category: "Products")
+
+  """
+  Adds an option to a product variant. A variant with at least one option is a bundle.
+  
+  Added in Saleor 3.24. 
+  
+  Requires one of the following permissions: MANAGE_PRODUCTS.
+  
+  Triggers the following webhook events:
+  - PRODUCT_VARIANT_UPDATED (async): A product variant was updated.
+  """
+  productVariantBundleOptionCreate(
+    """Fields required to create a bundle option."""
+    input: ProductVariantBundleOptionCreateInput!
+
+    """ID of the product variant that the option is added to."""
+    variantId: ID!
+  ): ProductVariantBundleOptionCreate @doc(category: "Products") @webhookEventsInfo(asyncEvents: [PRODUCT_VARIANT_UPDATED], syncEvents: [])
+
+  """
+  Updates an option of a bundle. Orders that were already placed are not affected.
+  
+  Added in Saleor 3.24. 
+  
+  Requires one of the following permissions: MANAGE_PRODUCTS.
+  
+  Triggers the following webhook events:
+  - PRODUCT_VARIANT_UPDATED (async): A product variant was updated.
+  """
+  productVariantBundleOptionUpdate(
+    """ID of the bundle option to update."""
+    id: ID!
+
+    """Fields required to update a bundle option."""
+    input: ProductVariantBundleOptionUpdateInput!
+  ): ProductVariantBundleOptionUpdate @doc(category: "Products") @webhookEventsInfo(asyncEvents: [PRODUCT_VARIANT_UPDATED], syncEvents: [])
+
+  """
+  Deletes an option of a bundle. A variant without options is no longer a bundle. Orders that were already placed are not affected.
+  
+  Added in Saleor 3.24. 
+  
+  Requires one of the following permissions: MANAGE_PRODUCTS.
+  
+  Triggers the following webhook events:
+  - PRODUCT_VARIANT_UPDATED (async): A product variant was updated.
+  """
+  productVariantBundleOptionDelete(
+    """ID of the bundle option to delete."""
+    id: ID!
+  ): ProductVariantBundleOptionDelete @doc(category: "Products") @webhookEventsInfo(asyncEvents: [PRODUCT_VARIANT_UPDATED], syncEvents: [])
 
   """
   Set default variant for a product. Mutation triggers PRODUCT_UPDATED webhook. 
@@ -26704,6 +26891,127 @@ input ProductVariantInput @doc(category: "Products") {
 }
 
 """
+Adds an option to a product variant. A variant with at least one option is a bundle.
+
+Added in Saleor 3.24. 
+
+Requires one of the following permissions: MANAGE_PRODUCTS.
+
+Triggers the following webhook events:
+- PRODUCT_VARIANT_UPDATED (async): A product variant was updated.
+"""
+type ProductVariantBundleOptionCreate @doc(category: "Products") @webhookEventsInfo(asyncEvents: [PRODUCT_VARIANT_UPDATED], syncEvents: []) {
+  """The created bundle option."""
+  option: ProductVariantBundleOption
+
+  """The product variant that is a bundle."""
+  productVariant: ProductVariant
+  errors: [ProductError!]!
+}
+
+"""
+Fields required to create a bundle option.
+
+Added in Saleor 3.24.
+"""
+input ProductVariantBundleOptionCreateInput @doc(category: "Products") {
+  """The name of the option."""
+  name: String!
+
+  """Determines if an item needs to be chosen to purchase the bundle."""
+  isRequired: Boolean = true
+
+  """List of items, from which a single one can be chosen."""
+  items: [ProductVariantBundleItemInput!]!
+}
+
+"""
+The item that can be chosen for a bundle option.
+
+Added in Saleor 3.24.
+"""
+input ProductVariantBundleItemInput @doc(category: "Products") {
+  """ID of the product variant supplied when the item is chosen."""
+  variantId: ID!
+
+  """The quantity of the variant included in a single bundle."""
+  quantity: Int = 1
+}
+
+"""
+Updates an option of a bundle. Orders that were already placed are not affected.
+
+Added in Saleor 3.24. 
+
+Requires one of the following permissions: MANAGE_PRODUCTS.
+
+Triggers the following webhook events:
+- PRODUCT_VARIANT_UPDATED (async): A product variant was updated.
+"""
+type ProductVariantBundleOptionUpdate @doc(category: "Products") @webhookEventsInfo(asyncEvents: [PRODUCT_VARIANT_UPDATED], syncEvents: []) {
+  """The updated bundle option."""
+  option: ProductVariantBundleOption
+
+  """The product variant that is a bundle."""
+  productVariant: ProductVariant
+  errors: [ProductError!]!
+}
+
+"""
+Fields required to update a bundle option.
+
+Added in Saleor 3.24.
+"""
+input ProductVariantBundleOptionUpdateInput @doc(category: "Products") {
+  """The name of the option."""
+  name: String
+
+  """Determines if an item needs to be chosen to purchase the bundle."""
+  isRequired: Boolean
+
+  """List of items to add."""
+  addItems: [ProductVariantBundleItemInput!]
+
+  """List of items to update."""
+  updateItems: [ProductVariantBundleItemUpdateInput!]
+
+  """List of IDs of the items to remove."""
+  removeItems: [ID!]
+}
+
+"""
+Fields required to update a bundle item.
+
+Added in Saleor 3.24.
+"""
+input ProductVariantBundleItemUpdateInput @doc(category: "Products") {
+  """ID of the bundle item to update."""
+  id: ID!
+
+  """The quantity of the variant included in a single bundle."""
+  quantity: Int!
+}
+
+"""
+Deletes an option of a bundle. A variant without options is no longer a bundle. Orders that were already placed are not affected.
+
+Added in Saleor 3.24. 
+
+Requires one of the following permissions: MANAGE_PRODUCTS.
+
+Triggers the following webhook events:
+- PRODUCT_VARIANT_UPDATED (async): A product variant was updated.
+"""
+type ProductVariantBundleOptionDelete @doc(category: "Products") @webhookEventsInfo(asyncEvents: [PRODUCT_VARIANT_UPDATED], syncEvents: []) {
+  """The deleted bundle option."""
+  option: ProductVariantBundleOption
+
+  """The product variant that the option belonged to."""
+  productVariant: ProductVariant
+  errors: [ProductError!]!
+}
+
+"""
 Set default variant for a product. Mutation triggers PRODUCT_UPDATED webhook. 
 
 Requires one of the following permissions: MANAGE_PRODUCTS.
@@ -28135,6 +28443,26 @@ input OrderLineCreateInput @doc(category: "Orders") {
   Custom price of the item.When the line with the same variant will be provided multiple times, the last price will be used.
   """
   price: PositiveDecimal
+
+  """
+  Items chosen for the options of the bundle. Required when the variant has any required option. Lines with the same variant and choices are merged.
+  
+  Added in Saleor 3.24.
+  """
+  bundleSelections: [BundleSelectionInput!]
+}
+
+"""
+The item chosen for a single option of a bundle.
+
+Added in Saleor 3.24.
+"""
+input BundleSelectionInput @doc(category: "Products") {
+  """ID of the bundle option."""
+  optionId: ID!
+
+  """ID of the item chosen for the option."""
+  itemId: ID!
 }
 
 """
@@ -28325,12 +28653,21 @@ input OrderFulfillLineInput @doc(category: "Orders") {
   """The ID of the order line."""
   orderLineId: ID
 
+  """
+  The ID of the component of the ordered bundle. Provide it to fulfill only this component instead of whole bundles.
+  
+  Added in Saleor 3.24.
+  """
+  bundleComponentId: ID
+
   """List of stock items to create."""
   stocks: [OrderFulfillStockInput!]!
 }
 
 input OrderFulfillStockInput @doc(category: "Orders") {
-  """The number of line items to be fulfilled from given warehouse."""
+  """
+  The number of line items to be fulfilled from given warehouse. The number of component items, when `bundleComponentId` is provided.
+  """
   quantity: Int!
 
   """ID of the warehouse from which the item will be fulfilled."""
@@ -28533,10 +28870,19 @@ input OrderReturnFulfillmentLineInput @doc(category: "Orders") {
   """The ID of the fulfillment line to return."""
   fulfillmentLineId: ID!
 
+  """
+  The ID of the component of the ordered bundle. Provide it to return only this component of the bundles from the line. In that case `quantity` is the number of the component items.
+  
+  Added in Saleor 3.24.
+  """
+  bundleComponentId: ID
+
   """The number of items to be returned."""
   quantity: Int!
 
-  """Determines, if the line should be added to replace order."""
+  """
+  Determines, if the line should be added to replace order. Bundles can be replaced only as a whole.
+  """
   replace: Boolean = false
 
   """
@@ -31675,6 +32021,8 @@ enum CheckoutErrorCode @doc(category: "Checkout") {
   NON_REMOVABLE_GIFT_LINE
   SHIPPING_CHANGE_FORBIDDEN
   MISSING_ADDRESS_DATA
+  BUNDLE_SELECTION_REQUIRED
+  INVALID_BUNDLE_SELECTION
 }
 
 """
@@ -31840,6 +32188,13 @@ input CheckoutLineInput @doc(category: "Checkout") {
   Warning: never store sensitive information, including financial data such as credit card details.
   """
   metadata: [MetadataInput!]
+
+  """
+  Items chosen for the options of a bundle. Each required option needs a choice.
+  
+  Added in Saleor 3.24.
+  """
+  bundleSelections: [BundleSelectionInput!]
 }
 
 input CheckoutValidationRules @doc(category: "Checkout") {
@@ -31885,6 +32240,7 @@ enum CheckoutCreateFromOrderUnavailableVariantErrorCode @doc(category: "Checkout
   PRODUCT_NOT_PUBLISHED
   QUANTITY_GREATER_THAN_LIMIT
   INSUFFICIENT_STOCK
+  BUNDLE_SELECTION_REQUIRED
 }
 
 type CheckoutCreateFromOrderError @doc(category: "Checkout") {
@@ -32049,6 +32405,13 @@ input CheckoutLineUpdateInput @doc(category: "Checkout") {
 
   """ID of the line."""
   lineId: ID
+
+  """
+  Items chosen for the options of a bundle. Together with `variantId` they point to the line to update. Can't be used with `lineId`.
+  
+  Added in Saleor 3.24.
+  """
+  bundleSelections: [BundleSelectionInput!]
 
   """
   Checkout line public metadata. Will add and update keys. To delete keys use deleteMetadata mutation. Can be read by any API client authorized to read the object it's attached to.
